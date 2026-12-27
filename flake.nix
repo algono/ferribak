@@ -12,16 +12,16 @@
       forAllSystems = nixpkgs.lib.genAttrs supportedSystems;
 
       # Updated automatically by .github/workflows/release.yml
-      releaseVersion = "0.1.0";
+      releaseVersion = "0.1.1";
       binaryAssets = {
         x86_64-linux = {
           url = "https://github.com/algono/ferribak/releases/download/v${releaseVersion}/ferribak-${releaseVersion}-linux-x86_64.tar.gz";
           # An empty hash (no release yet) disables the binary package.
-          hash = "sha256-bWjgRu7KjoPuyJsRxiPm+hvEJ88Z8eZhp67MuF7Ii3A=";
+          hash = "sha256-k0CYzx038zktcHwxPwrbXjtjt9cGIjATHovac/fEb2s=";
         };
         aarch64-linux = {
           url = "https://github.com/algono/ferribak/releases/download/v${releaseVersion}/ferribak-${releaseVersion}-linux-aarch64.tar.gz";
-          hash = "sha256-Eg/a9eJXcXElPaktTNNMe5xWamCM8gbmk0xoJgS8Wes=";
+          hash = "sha256-ByeKWE9TsgsSO5kmUdaRlQuao5Rq+23rJaTj1iswLB4=";
         };
       };
     in
