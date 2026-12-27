@@ -16,9 +16,11 @@
 ## Trait boundaries
 
 - **`Provider`**: `host_key`, `discover`, `remote`. A new Git host lists its repositories and returns a clean URL plus optional credentials limited to one origin.
-- **`Destination`**: `capabilities`, `local_root`, `stage`, `open`, `list`, `delete`. Keys are portable relative names, not paths.
+- **`Destination`**: `capabilities`, `local_root`, `stage`, `open`, `list`, `delete`. Keys are relative names, not paths. Windows-reserved names such as `aux` are rejected only when running on Windows, so a disk written elsewhere may hold files that Windows cannot open.
 - **`StagedObject`**: a `Write` that is finished, read back for verification, then promoted. SFTP and SMB can map this to a temporary name plus rename, OneDrive to an upload session plus move.
 - Live mirrors need a file system Git can use, so they require `local_root()`. Destinations without one support `mode = "bundle"` only.
+
+This contract favours safety over bandwidth and compatibility. Verifying through `reopen` downloads every new bundle in full from a remote destination. Snapshots are refused without `atomic_promote`, which excludes storage that cannot rename atomically (possibly some FTP servers). Revisit both with the first remote backend.
 
 Remote destinations will also need a local scratch directory setting, and locking and `init` moved behind the trait. Both are currently specific to `local`.
 
@@ -35,7 +37,7 @@ The manifest (`.json`) is published after its bundle passes verification. Rotati
 
 ## Credentials
 
-Git gets the token through `GIT_ASKPASS`, which points back to this executable. The token lives in the environment of that Git process tree, never in arguments, URLs or Git configuration. The helper answers only for the configured origin, and configured credential helpers are disabled so that none stores the token. Processes of the same user, and root, can still read a process's environment.
+Git gets the token through `GIT_ASKPASS`, which points back to this executable. The token lives in the environment of that Git process tree, never in arguments, URLs or Git configuration. The helper answers only for the configured origin, and configured credential helpers are disabled so that none stores the token. `url.*.insteadOf` rules are overridden for authenticated URLs, so they cannot divert a transfer away from the token; other Git settings, such as proxies and CA certificates, still apply. Git's trace variables stay usable because Git redacts `Authorization` headers unless `GIT_TRACE_REDACT` disables it, and that variable is removed. Processes of the same user, and root, can still read a process's environment.
 
 ## Left out as over-engineering
 

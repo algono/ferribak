@@ -132,6 +132,10 @@ impl Fixture {
     }
 
     fn run_with_token(&self, args: &[&str], token: Option<&str>) -> Output {
+        self.command(args, token).output().unwrap()
+    }
+
+    fn command(&self, args: &[&str], token: Option<&str>) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ferribak"));
         command
             .arg("--config")
@@ -153,7 +157,7 @@ impl Fixture {
         if let Some(token) = token {
             command.env("FERRIBAK_GITHUB_TOKEN", token);
         }
-        command.output().unwrap()
+        command
     }
 
     fn init(&self) {
@@ -425,14 +429,32 @@ fn authenticates_over_http_without_leaking_the_token() {
         "",
     );
     fixture.init();
+    // Many users rewrite HTTPS to SSH, which would bypass the token.
+    writeln!(
+        File::options()
+            .append(true)
+            .open(fixture.path("gitconfig"))
+            .unwrap(),
+        "[url \"ssh://git@rewritten.invalid/\"]\ninsteadOf = {}/",
+        server.url
+    )
+    .unwrap();
 
     let output = fixture.run_with_token(&["list"], Some(TOKEN));
     assert_code(&output, 0);
     assert_eq!(output.stdout, b"me/one\nme/two\n");
 
-    let output = fixture.run_with_token(&["--debug", "run", "--json"], Some(TOKEN));
+    // Git's own HTTP tracing must keep the credentials redacted.
+    let output = fixture
+        .command(&["--debug", "run", "--json"], Some(TOKEN))
+        .env("GIT_TRACE_CURL", "1")
+        .env("GIT_CURL_VERBOSE", "1")
+        .env("GIT_TRACE_REDACT", "0")
+        .output()
+        .unwrap();
     assert_code(&output, 0);
     assert_no_token(&output);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Authorization: Basic <redacted>"));
     let host = server.url.trim_start_matches("http://").replace(':', "_");
     let mirror = fixture.mirror(&host, "me/two");
     assert_eq!(

@@ -6,7 +6,7 @@ It backs up Git data only: not issues, pull request discussions, releases, wikis
 
 ## Usage
 
-Requires `git` in `PATH`.
+Requires `git` in `PATH`. Building from source needs Rust 1.89 or later and a C compiler (on Raspberry Pi OS: `sudo apt install build-essential`).
 
 ```sh
 ferribak config           # print the configuration path
@@ -96,7 +96,7 @@ WantedBy=timers.target
 
 Enable it with `sudo systemctl enable --now ferribak.timer`.
 
-`run` contacts GitHub before touching the disk if discovery or a token is configured, so an API failure does not spin it up. Temporary files stay on the destination disk, which needs free space for an unpacked copy of the largest repository. `init` places a marker on the disk, so an unmounted disk causes an error instead of filling the SD card.
+`run` contacts GitHub before touching the disk if discovery or a token is configured, so an API failure does not spin it up. Temporary files stay on the destination disk. Besides the backups already stored, leave free space for about three times the size of the largest repository with `mode = "bundle"` (temporary clone, new bundle and verification copy), or twice with `both` (new bundle and verification copy, plus the mirror itself on the first run). `ferribak verify` needs about one. `init` places a marker on the disk, so an unmounted disk causes an error instead of filling the SD card.
 
 ## Development
 

@@ -187,9 +187,11 @@ impl TryFrom<String> for BaseUrl {
             return Err("URLs must not contain credentials, queries or whitespace".into());
         }
         let authority = url.authority();
-        let host = authority
-            .rsplit_once(':')
-            .map_or(authority, |(host, _)| host);
+        // Only a numeric suffix is a port: `[::1]` has colons of its own.
+        let host = match authority.rsplit_once(':') {
+            Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
+            _ => authority,
+        };
         let loopback = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
         match url.0.split_once("://").map(|(scheme, _)| scheme) {
             Some("https") if !authority.is_empty() => Ok(url),
@@ -316,6 +318,27 @@ mod tests {
         let message = format!("{error:#}");
         assert!(message.contains("line 2"), "{message}");
         assert!(!message.contains("opaque0123"), "{message}");
+    }
+
+    #[test]
+    fn allows_plain_http_only_for_loopback() {
+        let parse = |url: &str| BaseUrl::try_from(url.to_owned());
+        for url in [
+            "http://localhost",
+            "http://127.0.0.1:8080/api",
+            "http://[::1]",
+            "http://[::1]/api",
+            "http://[::1]:8080",
+        ] {
+            assert!(parse(url).is_ok(), "{url}");
+        }
+        for url in [
+            "http://[::2]",
+            "http://[::1].example.com",
+            "http://localhost:80.example.com",
+        ] {
+            assert!(parse(url).is_err(), "{url}");
+        }
     }
 
     #[test]

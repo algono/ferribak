@@ -47,7 +47,10 @@ pub struct Object {
     pub size: u64,
 }
 
-/// A `/`-separated relative name whose segments are safe on every platform.
+/// A `/`-separated relative name of plain ASCII segments, safe on the current platform.
+///
+/// Names that only Windows reserves (such as `aux`) are rejected only on Windows, so that
+/// other systems can still back up such repositories.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Key(String);
 

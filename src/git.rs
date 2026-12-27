@@ -178,7 +178,7 @@ pub fn create_bundle<T>(
     }
 }
 
-/// Unpacks a complete pack into a new repository at `scratch`, checking every object,
+/// Indexes a complete pack into a new repository at `scratch`, checking every object,
 /// and confirms that everything reachable from `tips` is present.
 pub fn check_pack<'a>(
     scratch: &Path,
@@ -250,7 +250,11 @@ fn network_command(repo: Option<&Path>, remote: &Remote) -> Result<Command> {
         .args(["-c", "credential.helper="]);
     match &remote.auth {
         Some(auth) => {
+            // A user's `url.*.insteadOf` (often HTTPS to SSH) would bypass the token.
+            // The longest match wins, so this keeps the URL as it is.
             command
+                .arg("-c")
+                .arg(format!("url.{0}.insteadOf={0}", remote.url))
                 .env("GIT_ASKPASS", env::current_exe()?)
                 .env(ASKPASS_ORIGIN, &auth.origin)
                 .env(ASKPASS_USERNAME, auth.username)
