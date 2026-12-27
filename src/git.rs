@@ -13,7 +13,7 @@ use std::{
     ffi::OsStr,
     io::{Read, Write},
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread::{self, JoinHandle},
 };
 
@@ -305,7 +305,7 @@ fn output(command: &mut Command) -> Result<String> {
     log_command(command);
     let output = command.output().context("Could not run git")?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-    check(command, output.status.success(), &stderr)?;
+    check(command, output.status, &stderr)?;
     String::from_utf8(output.stdout).context("Git returned text that is not UTF-8")
 }
 
@@ -338,18 +338,20 @@ impl Process {
     fn wait(mut self) -> Result<()> {
         let status = self.child.wait().context("Could not wait for git")?;
         let stderr = self.stderr.join().unwrap_or_default();
-        check(&self.command, status.success(), &stderr)
+        check(&self.command, status, &stderr)
     }
 }
 
-fn check(command: &Command, success: bool, stderr: &str) -> Result<()> {
+fn check(command: &Command, status: ExitStatus, stderr: &str) -> Result<()> {
     let stderr = stderr.trim();
-    if success {
+    if status.success() {
         if !stderr.is_empty() {
             log::debug(stderr);
         }
         return Ok(());
     }
+    // Also names the signal, e.g. when the kernel kills Git for lack of memory.
+    log::debug(format_args!("git {}: {status}", subcommand(command)));
     let lines = stderr.lines().collect::<Vec<_>>();
     let tail = lines[lines.len().saturating_sub(10)..].join("\n");
     bail!("git {} failed: {tail}", subcommand(command))

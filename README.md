@@ -15,7 +15,7 @@ nix profile add github:algono/ferribak
 nix profile upgrade ferribak              # update later
 ```
 
-`x86_64-linux` installs the static release binary, once a release has been published. Other systems, including the Raspberry Pi 5 (`aarch64-linux`), build from source, as does `github:algono/ferribak#source`.
+`x86_64-linux` and `aarch64-linux` (Raspberry Pi 5) install the static release binary, once a release has been published. Until then, and on other systems, Nix builds from source, as does `github:algono/ferribak#source`.
 
 ### Windows (Scoop)
 
@@ -29,7 +29,7 @@ scoop install algono/ferribak
 
 ### Release archives
 
-[GitHub Releases](https://github.com/algono/ferribak/releases) has `x86_64` archives for Windows and Linux (static). Put the `ferribak` executable in a directory in your `PATH`.
+[GitHub Releases](https://github.com/algono/ferribak/releases) has archives for Windows (`x86_64`) and Linux (static, `x86_64` and `aarch64`, which covers the Raspberry Pi 5 with a 64-bit OS). Put the `ferribak` executable in a directory in your `PATH`.
 
 ### From source (Cargo)
 
@@ -98,6 +98,8 @@ ferribak verify           # re-check everything stored, offline
 ```
 
 `--config PATH` and `--debug` work with every command; `list`, `run` and `verify` accept `--json`. Reports go to stdout and everything else to stderr.
+
+To troubleshoot, add `--debug`: it prints the paths, backup mode and token source (never the token), API requests, `git` commands and their failure statuses, disk wait retries and snapshot decisions.
 
 | Exit code | Meaning |
 | :--- | :--- |
@@ -208,7 +210,7 @@ cargo test
 1. Bump `version` in `Cargo.toml`, sync `Cargo.lock` with `cargo check`, commit both and push to `main`.
 2. Push a matching tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
 
-The release workflow publishes the Windows ZIP and the static Linux tarball with their `.sha256` files, then commits the new version and Linux hash of `flake.nix` to `main` (pull afterwards).
+The release workflow publishes the Windows ZIP and the static `x86_64` and `aarch64` Linux tarballs with their `.sha256` files, then commits the new version and both Linux hashes of `flake.nix` to `main` (pull afterwards).
 
 ### Updating the Scoop bucket
 

@@ -19,6 +19,10 @@
           # An empty hash (no release yet) disables the binary package.
           hash = "";
         };
+        aarch64-linux = {
+          url = "https://github.com/algono/ferribak/releases/download/v${releaseVersion}/ferribak-${releaseVersion}-linux-aarch64.tar.gz";
+          hash = "";
+        };
       };
     in
     {

@@ -65,7 +65,14 @@ fn run(cli: &Cli) -> Result<u8> {
         print(&path.display().to_string())?;
         return Ok(SUCCESS);
     }
+    log::debug(format_args!("configuration: {}", path.display()));
     let config = config::load(&path)?;
+    log::debug(format_args!(
+        "destination: {} (wait_secs = {}), backup mode: {:?}",
+        config.destination.path.display(),
+        config.destination.wait_secs,
+        config.backup.mode
+    ));
     match &cli.command {
         Commands::Config => unreachable!("handled above"),
         Commands::Init => {

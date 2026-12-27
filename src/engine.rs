@@ -106,9 +106,13 @@ impl Engine<'_> {
             let latest = series.latest()?;
             if advertised.refs.is_empty() {
                 ensure!(latest.is_none(), NOW_EMPTY);
+                log::debug(format_args!("{repo}: the remote is empty; skipping"));
                 return Ok(RepoReport::new(repo, Status::Empty));
             }
             if latest.is_some_and(|latest| latest.fingerprint == advertised.fingerprint()) {
+                log::debug(format_args!(
+                    "{repo}: unchanged since the latest snapshot; skipping"
+                ));
                 return Ok(RepoReport::new(repo, Status::Unchanged));
             }
             let path = self.scratch.join("clone.git");
@@ -119,6 +123,7 @@ impl Engine<'_> {
         } else {
             let path = self.mirror_path(&host, &owner, &name)?;
             let Some((state, changed)) = self.sync_mirror(&remote, &path, &advertised)? else {
+                log::debug(format_args!("{repo}: the remote is empty; skipping"));
                 return Ok(RepoReport::new(repo, Status::Empty));
             };
             (path, state, changed)
@@ -138,6 +143,9 @@ impl Engine<'_> {
             .latest()?
             .is_none_or(|latest| latest.fingerprint != fingerprint)
         {
+            log::debug(format_args!(
+                "{repo}: no snapshot of the current refs; creating one"
+            ));
             let snapshot = series.create(&repo.to_string(), &path, &state, self.scratch)?;
             report.status = Status::Updated;
             report.snapshot_bytes = Some(snapshot.size);
@@ -145,6 +153,10 @@ impl Engine<'_> {
                 .rotate(self.backup.keep_last)
                 .with_context(|| format!("{} was stored, but rotation failed", snapshot.bundle))?;
             report.snapshot = Some(snapshot.bundle.to_string());
+        } else {
+            log::debug(format_args!(
+                "{repo}: the latest snapshot is current; not creating one"
+            ));
         }
         if self.backup.mode == Mode::Bundle {
             remove_dir(&path)?;
@@ -185,6 +197,10 @@ impl Engine<'_> {
         let before = git::local_refs(path)?;
         ensure!(!advertised.refs.is_empty(), NOW_EMPTY);
         if before == *advertised {
+            log::debug(format_args!(
+                "{}: the mirror is current; not fetching",
+                path.display()
+            ));
             return Ok(Some((before, false)));
         }
         git::update_mirror(remote, path, advertised.head.as_deref())?;

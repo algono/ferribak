@@ -254,8 +254,13 @@ pub fn load_token(github: &GitHub) -> Result<Option<Secret>> {
         }
     }
     let Some(path) = &github.token_file else {
+        log::debug("no token configured");
         return Ok(None);
     };
+    log::debug(format_args!(
+        "using the token from token_file {}",
+        path.display()
+    ));
     let value = fs::read_to_string(path)
         .with_context(|| format!("Could not read token file {}", path.display()))?;
     #[cfg(unix)]

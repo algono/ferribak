@@ -402,6 +402,48 @@ fn fatal_errors_use_exit_code_2() {
 }
 
 #[test]
+fn debug_explains_the_run_on_stderr_only() {
+    let fixture = Fixture::new();
+    fixture.create_remote("me/one");
+    fixture.commit("me/one", "main", "first");
+    fs::write(fixture.path("token"), TOKEN).unwrap();
+    // Serves the API request that validates the token.
+    let server = Server::start(fixture.path("remotes"));
+    let remotes = slashes(&fixture.path("remotes"));
+    fixture.configure(
+        &format!(
+            "api_url = \"{}/api\"\nweb_url = \"file:///{}\"\n\
+             repos = [\"me/one\", \"me/absent\"]\ntoken_file = \"{}\"",
+            server.url,
+            remotes.trim_start_matches('/'),
+            slashes(&fixture.path("token"))
+        ),
+        "mode = \"bundle\"",
+    );
+    fixture.init();
+
+    let run = || {
+        let output = fixture.run(&["--debug", "run", "--json"]);
+        assert_code(&output, 1);
+        assert_no_token(&output);
+        serde_json::from_slice::<Value>(&output.stdout).unwrap();
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let first = run();
+    for expected in [
+        "debug: configuration: ",
+        "debug: destination: ",
+        "backup mode: Bundle",
+        "debug: using the token from token_file ",
+        "debug: git ls-remote: exit",
+        "debug: me/one: no snapshot of the current refs; creating one",
+    ] {
+        assert!(first.contains(expected), "{expected}\n{first}");
+    }
+    assert!(run().contains("debug: me/one: unchanged since the latest snapshot; skipping"));
+}
+
+#[test]
 fn misplaced_token_is_not_printed() {
     let fixture = Fixture::new();
     fixture.configure(&format!("token = \"{TOKEN}\""), "");
