@@ -378,7 +378,9 @@ impl Process {
     }
 
     fn wait(mut self) -> Result<()> {
-        // Ends once every process holding the pipe has exited.
+        // Ends once every process holding the pipe has closed it, normally by exiting.
+        // A Git that closed it early would be unwatched until it exits. That is unlikely
+        // enough not to justify `unsafe` code to await the exit without reaping.
         let stderr = self.stderr.join().unwrap_or_default();
         // Stopped before reaping: until then the group's id cannot be reused.
         #[cfg(unix)]

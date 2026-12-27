@@ -466,6 +466,27 @@ fn fatal_errors_use_exit_code_2() {
     assert_code(&fixture.run(&["run"]), 0);
 }
 
+/// As after a terminal hang-up: diagnostics are lost, but the run carries on.
+#[test]
+fn a_closed_stderr_does_not_stop_the_run() {
+    let fixture = Fixture::new();
+    fixture.create_remote("me/one");
+    fixture.commit("me/one", "main", "first");
+    fixture.configure_local(&["me/one"], "");
+    fixture.init();
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = fixture
+        .command(&["--debug", "run"], None)
+        .stderr(writer)
+        .output()
+        .unwrap();
+
+    assert_code(&output, 0);
+    assert_eq!(fixture.bundles("me/one").len(), 1);
+}
+
 #[test]
 fn debug_explains_the_run_on_stderr_only() {
     let fixture = Fixture::new();

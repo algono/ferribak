@@ -10,20 +10,22 @@ Replace every placeholder:
 | `<UUID>` | The disk's file system UUID, from `lsblk -f` |
 | `<MOUNT_PATH>` | Where the disk is mounted; an absolute path without spaces |
 | `<BACKUP_DIR>` | The backup directory inside the disk |
-| `<CONFIG_PATH>` | The configuration file, as printed by `ferribak config` run as `<USER>` |
-| `<FERRIBAK_PATH>` | The executable, as printed by `command -v ferribak` |
+| `<CONFIG_PATH>` | The configuration file, as printed by `ferribak config` run as `<USER>`; without spaces |
+| `<FERRIBAK_PATH>` | The executable, as printed by `command -v ferribak`; without spaces |
 
 ## 1. Check the software
 
 Install `ferribak` as described in the [README](../README.md#install). The release binaries are 64-bit; on a 32-bit OS, build from source (Rust 1.89 or later).
 
-`ferribak` needs a `git` that has `fetch --no-write-fetch-head` and `init --object-format`, which arrived in Git 2.29. Images based on Debian Buster ship an older one:
+`ferribak` needs Git 2.29 or later, for `fetch --no-write-fetch-head` and `init --object-format`. Older OS images, such as those based on Debian Buster, may have an older one, so check on the Pi:
 
 ```sh
 git --version
 ```
 
-If it is too old, upgrade the OS or install `ferribak` with Nix on a 64-bit OS, which brings its own Git.
+Prefer 2.36 or later: `ferribak` asks Git to flush what it writes to disk (`core.fsync=all`), and older versions silently ignore that, which makes the mirrors more vulnerable to power loss.
+
+If yours is too old, upgrade the OS or install `ferribak` with Nix on a 64-bit OS, which brings its own Git.
 
 ## 2. Mount the disk
 
@@ -188,7 +190,7 @@ Shut down from EmulationStation's menu or with `sudo poweroff`. On `SIGTERM`, `f
 
   ```sh
   sudo systemctl stop ferribak.timer ferribak.service
-  pgrep -a 'ferribak|git'                     # must print nothing
+  pgrep -a '^\.?(ferribak|git($|-))'          # must print nothing
   find <MOUNT_PATH>/<BACKUP_DIR>/mirrors \( -name '*.lock' -o -name 'tmp_pack_*' -o -name '.tmp-*' \) -print
   ```
 
