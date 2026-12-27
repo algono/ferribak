@@ -1,11 +1,15 @@
 use super::{GitAuth, Provider, Remote, RepoId, wildcard_match};
 use crate::{
-    config::{Discovery, GitHub as Config},
-    log::{self, Secret},
+    config::{Discovery, GitHub as Config, TOKEN_VARIABLES},
+    log::{self, BASIC_AUTH_USERNAME, Secret},
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, de::DeserializeOwned};
-use std::{collections::BTreeMap, thread, time::Duration};
+use std::{
+    collections::BTreeMap,
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use ureq::{Agent, http::HeaderMap};
 
 const ATTEMPTS: u32 = 4;
@@ -133,7 +137,10 @@ impl Provider for GitHub<'_> {
         let mut selected = BTreeMap::new();
         if self.config.discovery.enabled {
             if self.token.is_none() {
-                bail!("Discovery needs a token: set FERRIBAK_GITHUB_TOKEN or github.token_file");
+                bail!(
+                    "Discovery needs a token: set {} or github.token_file",
+                    TOKEN_VARIABLES.join(", ")
+                );
             }
             let found = self.list_accessible().context("Discovery failed")?;
             log::debug(format_args!(
@@ -170,7 +177,7 @@ impl Provider for GitHub<'_> {
                 .filter(|_| !web_url.is_file())
                 .map(|token| GitAuth {
                     origin: web_url.origin().to_owned(),
-                    username: "x-access-token",
+                    username: BASIC_AUTH_USERNAME,
                     token,
                 }),
         }
@@ -198,17 +205,65 @@ fn has_next_page(headers: &HeaderMap) -> bool {
 
 /// Seconds to wait if the response is a rate limit, or `None` for a plain denial.
 fn rate_limit_wait(headers: &HeaderMap) -> Option<u64> {
-    let number = |name: &str| headers.get(name)?.to_str().ok()?.parse::<u64>().ok();
+    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let number = |name: &str| text(name)?.parse::<u64>().ok();
+    // Prefer the server's clock: a Raspberry Pi without a clock battery can be far off,
+    // which would turn a short wait into an apparently huge one, or into none at all.
+    let now = || {
+        text("date").and_then(parse_http_date).unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        })
+    };
     if let Some(wait) = number("retry-after") {
         return Some(wait);
     }
+    if let Some(until) = text("retry-after").and_then(parse_http_date) {
+        return Some(until.saturating_sub(now()));
+    }
     (number("x-ratelimit-remaining") == Some(0)).then(|| {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        number("x-ratelimit-reset").map_or(u64::MAX, |reset| reset.saturating_sub(now) + 1)
+        number("x-ratelimit-reset").map_or(u64::MAX, |reset| {
+            reset.saturating_sub(now()).saturating_add(1)
+        })
     })
+}
+
+/// Seconds since the epoch of a date such as `Sun, 06 Nov 1994 08:49:37 GMT`, the only
+/// format HTTP allows servers to generate.
+fn parse_http_date(value: &str) -> Option<u64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut parts = value.split_once(", ")?.1.split(' ');
+    let day = parts.next()?.parse::<u64>().ok()?;
+    let name = parts.next()?;
+    let month = MONTHS.iter().position(|month| *month == name)? as u64 + 1;
+    let year = parts.next()?.parse::<u64>().ok()?;
+    let mut time = parts
+        .next()?
+        .split(':')
+        .map(|part| part.parse::<u64>().ok());
+    let (hour, minute, second) = (time.next()??, time.next()??, time.next()??);
+    let valid = (1970..=9999).contains(&year)
+        && (1..=31).contains(&day)
+        && hour < 24
+        && minute < 60
+        && second <= 60
+        && time.next().is_none()
+        && parts.next() == Some("GMT")
+        && parts.next().is_none();
+    if !valid {
+        return None;
+    }
+    // Days-from-civil, with years starting in March so leap days come last.
+    let year = year - u64::from(month <= 2);
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let year_of_era = year % 400;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = year / 400 * 146_097 + day_of_era - 719_468;
+    Some(days * 86400 + hour * 3600 + minute * 60 + second)
 }
 
 #[cfg(test)]
@@ -249,5 +304,57 @@ mod tests {
         assert_eq!(rate_limit_wait(&headers), Some(u64::MAX));
         headers.insert("retry-after", "5".parse().unwrap());
         assert_eq!(rate_limit_wait(&headers), Some(5));
+    }
+
+    #[test]
+    fn measures_rate_limit_waits_by_the_server_clock() {
+        let mut headers = HeaderMap::new();
+        let mut set = |name: &'static str, value: &str| {
+            headers.insert(name, value.parse().unwrap());
+            rate_limit_wait(&headers)
+        };
+        set("date", "Sun, 06 Nov 1994 08:49:37 GMT");
+        set("x-ratelimit-remaining", "0");
+        assert_eq!(set("x-ratelimit-reset", "784111807"), Some(31));
+        assert_eq!(
+            set("retry-after", "Sun, 06 Nov 1994 08:50:07 GMT"),
+            Some(30)
+        );
+        assert_eq!(set("retry-after", "Sun, 06 Nov 1994 08:00:00 GMT"), Some(0));
+        // Unreadable values fall back to the reset time.
+        assert_eq!(set("retry-after", "soon"), Some(31));
+    }
+
+    #[test]
+    fn parses_http_dates() {
+        for (date, expected) in [
+            ("Thu, 01 Jan 1970 00:00:00 GMT", 0),
+            ("Tue, 29 Feb 2000 00:00:00 GMT", 951_782_400),
+            ("Tue, 31 Dec 2024 23:59:59 GMT", 1_735_689_599),
+        ] {
+            assert_eq!(parse_http_date(date), Some(expected), "{date}");
+        }
+        for bad in [
+            "",
+            "5",
+            "Sun, 06 Nov 1994 08:49:37 CET",
+            "Sun, 06 Foo 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 25:00:00 GMT",
+        ] {
+            assert_eq!(parse_http_date(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn missing_token_error_names_every_source() {
+        let mut config = Config::default();
+        config.discovery.enabled = true;
+        let error = GitHub::new(&config, None)
+            .discover()
+            .unwrap_err()
+            .to_string();
+        for source in TOKEN_VARIABLES.iter().chain([&"github.token_file"]) {
+            assert!(error.contains(source), "{error}");
+        }
     }
 }

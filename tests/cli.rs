@@ -345,6 +345,71 @@ fn keeps_the_backup_when_the_remote_is_emptied() {
 }
 
 #[test]
+fn retries_a_failed_rotation_while_unchanged() {
+    for mode in ["both", "bundle"] {
+        let fixture = Fixture::new();
+        fixture.create_remote("me/one");
+        fixture.commit("me/one", "main", "first");
+        fixture.configure_local(&["me/one"], &format!("mode = \"{mode}\"\nkeep_last = 1"));
+        fixture.init();
+        fixture.run_json(0);
+
+        // A directory in place of the old bundle cannot be deleted as a file.
+        let old = fixture.bundles("me/one")[0].clone();
+        fs::remove_file(&old).unwrap();
+        fs::create_dir(&old).unwrap();
+        fixture.commit("me/one", "main", "second");
+        let report = fixture.run_json(1);
+        let error = report["repos"][0]["error"].as_str().unwrap();
+        assert!(error.contains("was stored, but rotation failed"), "{error}");
+        // Still failing, and still reported, although nothing changed.
+        fixture.run_json(1);
+
+        fs::remove_dir(&old).unwrap();
+        let report = fixture.run_json(0);
+        assert_eq!(report["repos"][0]["status"], "unchanged");
+        assert_eq!(report["repos"][0]["rotated"], 1);
+        assert!(!old.with_extension("json").exists());
+        assert_eq!(fixture.bundles("me/one").len(), 1);
+    }
+}
+
+/// Windows cannot use `dot.` as a directory name; other systems can.
+#[test]
+fn names_ending_in_a_dot_behave_alike_in_every_mode() {
+    for mode in ["mirror", "bundle", "both"] {
+        let fixture = Fixture::new();
+        fixture.create_remote("me/dot.");
+        fixture.commit("me/dot.", "main", "first");
+        fixture.configure_local(&["me/dot."], &format!("mode = \"{mode}\""));
+        fixture.init();
+        fixture.run_json(if cfg!(windows) { 1 } else { 0 });
+    }
+}
+
+#[test]
+fn verify_ignores_directories_that_are_not_mirrors() {
+    let fixture = Fixture::new();
+    fixture.create_remote("me/one");
+    fixture.commit("me/one", "main", "first");
+    fixture.configure_local(&["me/one"], "mode = \"mirror\"");
+    fixture.init();
+    fixture.run_json(0);
+    let owner = fixture
+        .destination()
+        .join("mirrors")
+        .join("local")
+        .join("me");
+    fs::create_dir(owner.join("stray")).unwrap();
+    fs::create_dir(owner.join(".git")).unwrap();
+
+    let output = fixture.run(&["verify", "--json"]);
+    assert_code(&output, 0);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["items"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn verify_detects_damaged_and_missing_bundles() {
     let fixture = Fixture::new();
     fixture.create_remote("me/one");

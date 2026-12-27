@@ -33,7 +33,7 @@ Remote destinations will also need a local scratch directory setting, and lockin
   bundles/<host>/<owner>/<name>/<UTC timestamp>.{bundle,json}
 ```
 
-The manifest (`.json`) is published after its bundle passes verification. Rotation only counts snapshots with a manifest, and runs only after a new one is stored.
+The manifest (`.json`) is published after its bundle passes verification. Rotation only counts snapshots with a manifest, and runs only when the latest snapshot is current: after storing a new one, and on later unchanged runs, which finishes a rotation that failed. A lower `keep_last` therefore applies on the next run.
 
 ## Credentials
 

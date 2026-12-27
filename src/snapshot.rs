@@ -2,6 +2,9 @@
 //!
 //! Each snapshot is `<id>.bundle` plus a `<id>.json` manifest. The manifest is written
 //! last, so only verified snapshots have one and only those count for rotation.
+//!
+//! An interrupted run can leave a bundle without a manifest. It is never deleted
+//! automatically: `verify` reports it for the user to remove.
 
 use crate::{
     destination::{Destination, Key, local::remove_dir},

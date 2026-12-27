@@ -113,12 +113,20 @@ impl Engine<'_> {
                 log::debug(format_args!(
                     "{repo}: unchanged since the latest snapshot; skipping"
                 ));
-                return Ok(RepoReport::new(repo, Status::Unchanged));
+                let mut report = RepoReport::new(repo, Status::Unchanged);
+                report.rotated = self.finish_rotation(&series)?;
+                return Ok(report);
             }
             let path = self.scratch.join("clone.git");
             remove_dir(&path)?;
             git::clone_mirror(&remote, &path)?;
             let state = git::local_refs(&path)?;
+            // Emptied since it was listed.
+            if state.refs.is_empty() {
+                ensure!(series.latest()?.is_none(), NOW_EMPTY);
+                remove_dir(&path)?;
+                return Ok(RepoReport::new(repo, Status::Empty));
+            }
             (path, state, true)
         } else {
             let path = self.mirror_path(&host, &owner, &name)?;
@@ -157,6 +165,7 @@ impl Engine<'_> {
             log::debug(format_args!(
                 "{repo}: the latest snapshot is current; not creating one"
             ));
+            report.rotated = self.finish_rotation(&series)?;
         }
         if self.backup.mode == Mode::Bundle {
             remove_dir(&path)?;
@@ -164,7 +173,18 @@ impl Engine<'_> {
         Ok(report)
     }
 
+    /// Retries a rotation that failed after an earlier run stored its snapshot.
+    /// Only call this when the latest snapshot is intact and current.
+    fn finish_rotation(&self, series: &Series) -> Result<usize> {
+        series
+            .rotate(self.backup.keep_last)
+            .context("The latest snapshot is current, but rotation failed")
+    }
+
     fn mirror_path(&self, host: &str, owner: &str, name: &str) -> Result<PathBuf> {
+        // Bundles use the bare name as a directory, which Windows restricts more than
+        // `name.git`. Checking it here makes every mode accept the same repositories.
+        Key::new(&[name])?;
         let key = Key::new(&["mirrors", host, owner, &format!("{name}.git")])?;
         let mut path = self
             .destination
@@ -191,6 +211,10 @@ impl Engine<'_> {
             remove_dir(&staging)?;
             git::clone_mirror(remote, &staging)?;
             let state = git::local_refs(&staging)?;
+            // Emptied since it was listed.
+            if state.refs.is_empty() {
+                return Ok(None);
+            }
             promote_path(&staging, path)?;
             return Ok(Some((state, true)));
         }
@@ -203,7 +227,7 @@ impl Engine<'_> {
             ));
             return Ok(Some((before, false)));
         }
-        git::update_mirror(remote, path, advertised.head.as_deref())?;
+        git::update_mirror(remote, path, advertised)?;
         let after = git::local_refs(path)?;
         let changed = after != before;
         Ok(Some((after, changed)))
@@ -240,10 +264,12 @@ pub fn verify(destination: &dyn Destination, scratch: &Path) -> Result<Vec<Check
     Ok(reports)
 }
 
-/// Directories exactly `depth` levels down: `host/owner/name.git`.
+/// `*.git` directories exactly `depth` levels down: `host/owner/name.git`.
 fn find_mirrors(dir: &Path, depth: usize) -> Result<Vec<PathBuf>> {
     if depth == 0 {
-        return Ok(vec![dir.to_owned()]);
+        // Anything else was not created by us.
+        let mirror = dir.extension().is_some_and(|extension| extension == "git");
+        return Ok(mirror.then(|| dir.to_owned()).into_iter().collect());
     }
     if !dir.exists() {
         return Ok(Vec::new());
@@ -259,4 +285,72 @@ fn find_mirrors(dir: &Path, depth: usize) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::GitHub as GitHubConfig, destination::local::LocalDestination,
+        provider::github::GitHub,
+    };
+    use std::{process::Command, time::Duration};
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("--git-dir")
+            .arg(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    /// `advertised` is deliberately stale: the remote is emptied after it was listed.
+    #[test]
+    fn a_remote_emptied_after_listing_does_not_touch_the_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("remote.git");
+        git(&source, &["init", "--quiet", "--bare"]);
+        let file = dir.path().join("file");
+        fs::write(&file, "content").unwrap();
+        let oid = git(&source, &["hash-object", "-w", file.to_str().unwrap()]);
+        git(&source, &["update-ref", "refs/tags/one", &oid]);
+        let remote = Remote {
+            url: source.to_str().unwrap().to_owned(),
+            auth: None,
+        };
+        let advertised = git::remote_refs(&remote).unwrap();
+
+        LocalDestination::init(dir.path()).unwrap();
+        let destination = LocalDestination::open(dir.path(), Duration::ZERO).unwrap();
+        let _lock = destination.lock().unwrap();
+        let config = GitHubConfig::default();
+        let provider = GitHub::new(&config, None);
+        let engine = Engine {
+            provider: &provider,
+            destination: &destination,
+            backup: &Backup::default(),
+            scratch: &destination.scratch_dir(),
+        };
+        let mirror = dir.path().join("mirror.git");
+        engine
+            .sync_mirror(&remote, &mirror, &advertised)
+            .unwrap()
+            .unwrap();
+
+        // Another ref appears so that the mirror is stale, then everything goes.
+        git(&source, &["update-ref", "refs/tags/two", &oid]);
+        let stale = git::remote_refs(&remote).unwrap();
+        git(&source, &["update-ref", "-d", "refs/tags/one"]);
+        git(&source, &["update-ref", "-d", "refs/tags/two"]);
+        assert!(engine.sync_mirror(&remote, &mirror, &stale).is_err());
+        assert_eq!(git::local_refs(&mirror).unwrap(), advertised);
+
+        let new = dir.path().join("new.git");
+        let synced = engine.sync_mirror(&remote, &new, &advertised).unwrap();
+        assert!(synced.is_none());
+        assert!(!new.exists());
+    }
 }

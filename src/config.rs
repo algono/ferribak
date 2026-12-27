@@ -192,6 +192,10 @@ impl TryFrom<String> for BaseUrl {
             Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
             _ => authority,
         };
+        // Not for file://, where `C:` can be a Windows drive.
+        if !url.is_file() && authority.ends_with(':') {
+            return Err("URLs must not have an empty port".into());
+        }
         let loopback = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
         match url.0.split_once("://").map(|(scheme, _)| scheme) {
             Some("https") if !authority.is_empty() => Ok(url),
@@ -341,6 +345,10 @@ mod tests {
             "http://[::2]",
             "http://[::1].example.com",
             "http://localhost:80.example.com",
+            "http://localhost:",
+            "http://127.0.0.1:/api",
+            "http://[::1]:",
+            "https://example.com:/",
         ] {
             assert!(parse(url).is_err(), "{url}");
         }

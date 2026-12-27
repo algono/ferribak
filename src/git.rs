@@ -124,7 +124,17 @@ pub fn clone_mirror(remote: &Remote, target: &Path) -> Result<()> {
 }
 
 /// Makes the mirror match the remote, including deleted and force-pushed refs.
-pub fn update_mirror(remote: &Remote, repo: &Path, head: Option<&str>) -> Result<()> {
+///
+/// Fails without pruning anything if the remote lost the advertised default branch (or,
+/// lacking one, the first advertised ref), so a remote emptied since it was listed cannot
+/// wipe the mirror.
+pub fn update_mirror(remote: &Remote, repo: &Path, advertised: &RefState) -> Result<()> {
+    let head = advertised.head.as_deref();
+    // Git requires a ref named without a wildcard to exist, and checks that against the
+    // same ref advertisement it prunes by, before pruning.
+    let required = head
+        .or_else(|| advertised.refs.keys().next().map(String::as_str))
+        .context("The remote advertised no refs")?;
     let mut fetch = network_command(Some(repo), remote)?;
     // Not --atomic: that fails when a branch `a` is replaced by `a/b`.
     fetch.args([
@@ -135,6 +145,7 @@ pub fn update_mirror(remote: &Remote, repo: &Path, head: Option<&str>) -> Result
         "--",
         &remote.url,
         "+refs/*:refs/*",
+        required,
     ]);
     output(&mut fetch)?;
     if let Some(head) = head {

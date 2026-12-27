@@ -5,12 +5,15 @@ use std::{
     fs::{self, File, TryLockError},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
 
 const METADATA_DIR: &str = ".ferribak";
 const LAYOUT_VERSION: &str = "1";
+/// Pauses between attempts to rename something another program holds open (Windows).
+const RENAME_RETRY_DELAYS_MS: [u64; 6] = [50, 100, 200, 400, 800, 1600];
 
 #[derive(Debug)]
 pub struct LocalDestination {
@@ -141,8 +144,10 @@ impl Destination for LocalDestination {
     }
 
     fn stage(&self, key: &Key) -> Result<Box<dyn StagedObject>> {
-        // Only one object is staged at a time, so a short fixed name is enough.
-        let staging = self.scratch_dir().join("staged.partial");
+        // Unique within this process, which holds the lock; short for Windows paths.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let staging = self.scratch_dir().join(format!("staged-{number}.partial"));
         let file = File::create(&staging)
             .with_context(|| format!("Could not create {}", staging.display()))?;
         Ok(Box::new(LocalStaged {
@@ -265,8 +270,34 @@ fn open_file(path: &Path) -> Result<Box<dyn Read>> {
 pub fn promote_path(from: &Path, to: &Path) -> Result<()> {
     let parent = to.parent().context("The target has no parent directory")?;
     fs::create_dir_all(parent).with_context(|| format!("Could not create {}", parent.display()))?;
-    fs::rename(from, to).with_context(|| format!("Could not move {} into place", to.display()))?;
+    retry(|| fs::rename(from, to), is_transient, thread::sleep)
+        .with_context(|| format!("Could not move {} into place", to.display()))?;
     sync_dir(parent)
+}
+
+/// Antivirus and indexing programs briefly open new files, which makes Windows refuse to
+/// rename them: access denied (5), sharing violation (32) or lock violation (33).
+/// Elsewhere open files can be renamed, so nothing is retried.
+fn is_transient(error: &io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// Repeats `operation` while it fails transiently, at most once per retry delay.
+fn retry(
+    mut operation: impl FnMut() -> io::Result<()>,
+    transient: impl Fn(&io::Error) -> bool,
+    mut pause: impl FnMut(Duration),
+) -> io::Result<()> {
+    for delay in RENAME_RETRY_DELAYS_MS {
+        match operation() {
+            Err(error) if transient(&error) => {
+                log::debug(format_args!("{error}; retrying in {delay}ms"));
+                pause(Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    operation()
 }
 
 /// Makes renames durable. Windows offers no equivalent for directories.
@@ -341,6 +372,54 @@ mod tests {
         destination.delete(&key).unwrap();
         destination.delete(&key).unwrap();
         assert!(destination.list(&prefix).unwrap().is_empty());
+    }
+
+    #[test]
+    fn staged_objects_do_not_share_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (destination, _lock) = destination(&dir);
+        let keys = ["a", "b"].map(|name| Key::new(&[name]).unwrap());
+        let mut staged = keys.each_ref().map(|key| destination.stage(key).unwrap());
+        for (object, key) in staged.iter_mut().zip(&keys) {
+            object.write_all(key.as_str().as_bytes()).unwrap();
+        }
+        for object in staged {
+            object.promote().unwrap();
+        }
+        for key in &keys {
+            let mut text = String::new();
+            destination
+                .open(key)
+                .unwrap()
+                .read_to_string(&mut text)
+                .unwrap();
+            assert_eq!(text, key.as_str());
+        }
+    }
+
+    #[test]
+    fn retries_only_transient_errors_a_bounded_number_of_times() {
+        let attempts = |failures: usize, transient: bool| {
+            let mut calls = 0;
+            let result = retry(
+                || {
+                    calls += 1;
+                    if calls <= failures {
+                        Err(io::Error::other("busy"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_| transient,
+                |_| {},
+            );
+            (calls, result.is_ok())
+        };
+        let limit = RENAME_RETRY_DELAYS_MS.len() + 1;
+        assert_eq!(attempts(0, true), (1, true));
+        assert_eq!(attempts(2, true), (3, true));
+        assert_eq!(attempts(usize::MAX, true), (limit, false));
+        assert_eq!(attempts(1, false), (1, false));
     }
 
     #[test]

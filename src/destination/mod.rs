@@ -33,6 +33,7 @@ pub struct Capabilities {
 }
 
 /// An object that stays invisible until promoted. Dropping it discards the data.
+/// Objects staged at the same time must not share temporary storage.
 pub trait StagedObject: Write {
     /// Flushes everything to durable storage; no writes may follow.
     fn finish(&mut self) -> Result<()>;

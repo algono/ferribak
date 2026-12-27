@@ -9,6 +9,8 @@ use std::{
 };
 
 const MASK: &str = "[REDACTED]";
+/// The HTTP Basic username that Git sends along with the token.
+pub const BASIC_AUTH_USERNAME: &str = "x-access-token";
 const TOKEN_PREFIXES: [&str; 6] = ["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"];
 
 static DEBUG: AtomicBool = AtomicBool::new(false);
@@ -19,12 +21,13 @@ static SECRETS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub struct Secret(String);
 
 impl Secret {
-    /// Wraps the value and registers it for redaction.
+    /// Wraps the value and registers it, also as sent by HTTP Basic, for redaction.
     pub fn new(value: String) -> Self {
+        let basic = base64(format!("{BASIC_AUTH_USERNAME}:{value}").as_bytes());
         SECRETS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(value.clone());
+            .extend([value.clone(), basic]);
         Self(value)
     }
 
@@ -55,6 +58,26 @@ pub fn debug(message: impl fmt::Display) {
     if DEBUG.load(Ordering::Relaxed) {
         info(format_args!("debug: {message}"));
     }
+}
+
+/// Standard Base64 with padding.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    bytes
+        .chunks(3)
+        .flat_map(|chunk| {
+            let mut block = [0; 4];
+            block[1..=chunk.len()].copy_from_slice(chunk);
+            let bits = u32::from_be_bytes(block);
+            (0..4).map(move |index| {
+                if index <= chunk.len() {
+                    char::from(ALPHABET[(bits >> (18 - 6 * index)) as usize & 63])
+                } else {
+                    '='
+                }
+            })
+        })
+        .collect()
 }
 
 /// Masks registered secrets, GitHub-shaped tokens and credentials in URLs.
@@ -119,6 +142,28 @@ mod tests {
             redact("fatal: 'https://user:pw@github.com/a/b' and https://x.y/@z"),
             format!("fatal: 'https://{MASK}@github.com/a/b' and https://x.y/@z")
         );
+    }
+
+    #[test]
+    fn redacts_the_basic_authorization_value() {
+        let _secret = Secret::new("opaque-unit-test-credential".into());
+        assert_eq!(
+            redact("Authorization: Basic eC1hY2Nlc3MtdG9rZW46b3BhcXVlLXVuaXQtdGVzdC1jcmVkZW50aWFs"),
+            format!("Authorization: Basic {MASK}")
+        );
+    }
+
+    #[test]
+    fn encodes_base64() {
+        for (text, expected) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64(text.as_bytes()), expected);
+        }
     }
 
     #[test]
