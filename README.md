@@ -117,7 +117,7 @@ On Linux, `SIGINT` (Ctrl-C), `SIGTERM`, `SIGHUP` and `SIGQUIT` stop `run` and `v
 [github]
 repos = ["me/project"]                    # always included
 token_file = "/home/me/.config/ferribak/token"
-token_files = ["/home/me/.config/ferribak/token-my-org"]  # optional, more tokens
+token_files = ["/home/me/.config/ferribak/token-org"]  # optional, more tokens
 
 [github.discovery]
 enabled = true                            # default: false
@@ -144,7 +144,7 @@ The token comes from `FERRIBAK_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` or `tok
 ### Snippet to paste a token to a file without leaving it in the shell history:
 
 ```bash
-token_file=~/.config/ferribak/token-my-org
+token_file=~/.config/ferribak/token-org
 install -d -m 700 ~/.config/ferribak
 (umask 077 && read -rs -p "GitHub token: " token && printf '%s\n' "$token" > "$token_file")
 unset token
