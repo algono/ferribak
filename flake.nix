@@ -36,8 +36,11 @@
           };
 
           # ferribak runs `git`. Bundling it works even where PATH is minimal (systemd).
+          # `fbk` links to the wrapper, so it gets the same `git`. The link replaces the
+          # copy Cargo builds, and does not need `fbk` in the release archive.
           wrapWithGit = ''
             wrapProgram "$out/bin/ferribak" --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.gitMinimal ]}
+            ln -sfn ferribak "$out/bin/fbk"
           '';
 
           source = pkgs.rustPlatform.buildRustPackage {

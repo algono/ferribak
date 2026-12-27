@@ -190,7 +190,7 @@ Shut down from EmulationStation's menu or with `sudo poweroff`. On `SIGTERM`, `f
 
   ```sh
   sudo systemctl stop ferribak.timer ferribak.service
-  pgrep -a '^\.?(ferribak|git($|-))'          # must print nothing
+  pgrep -a '^(\.?ferribak|fbk$|git($|-))'     # must print nothing
   find <MOUNT_PATH>/<BACKUP_DIR>/mirrors \( -name '*.lock' -o -name 'tmp_pack_*' -o -name '.tmp-*' \) -print
   ```
 

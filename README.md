@@ -8,6 +8,8 @@ It backs up Git data only: not issues, pull request discussions, releases, wikis
 
 `ferribak` runs `git`. The Nix package brings its own; every other method needs `git` in `PATH`.
 
+`fbk` is a short alias for interactive use, with the same commands and options. Keep using `ferribak` in scripts and `systemd` units.
+
 ### Linux, WSL2 and Raspberry Pi 5 (Nix flakes)
 
 ```sh
@@ -29,7 +31,7 @@ scoop install algono/ferribak
 
 ### Release archives
 
-[GitHub Releases](https://github.com/algono/ferribak/releases) has archives for Windows (`x86_64`) and Linux (static, `x86_64` and `aarch64`, which covers the Raspberry Pi 5 with a 64-bit OS). Put the `ferribak` executable in a directory in your `PATH`.
+[GitHub Releases](https://github.com/algono/ferribak/releases) has archives for Windows (`x86_64`) and Linux (static, `x86_64` and `aarch64`, which covers the Raspberry Pi 5 with a 64-bit OS). Put the `ferribak` executable in a directory in your `PATH`, along with `fbk` if you want the alias (archives of releases after 0.1.2 include it).
 
 ### From source (Cargo)
 
@@ -364,6 +366,8 @@ The release workflow publishes the Windows ZIP and the static `x86_64` and `aarc
 ### Updating the Scoop bucket
 
 Once the release workflow has finished, copy `ferribak.json` to `bucket/ferribak.json` in [scoop-algono](https://github.com/algono/scoop-algono) (first time only) and run its Excavate workflow, which fills in `version`, `url` and `hash`.
+
+Excavate does not copy other changes, such as to `bin`: make those in the bucket by hand. Only list an executable there once the release it points to contains it, or installing fails.
 
 ## License
 

@@ -6,6 +6,17 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/algono/ferribak"
 edition = "2024"
 rust-version = "1.89"
+default-run = "ferribak"
+
+[[bin]]
+name = "ferribak"
+path = "src/main.rs"
+
+# Short alias for interactive use.
+[[bin]]
+name = "fbk"
+path = "src/fbk.rs"
+test = false # the unit tests already run as part of `ferribak`
 
 [dependencies]
 anyhow = "1"

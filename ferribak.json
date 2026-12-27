@@ -13,7 +13,10 @@
             "hash": "0000000000000000000000000000000000000000000000000000000000000000"
         }
     },
-    "bin": "ferribak.exe",
+    "bin": [
+        "ferribak.exe",
+        "fbk.exe"
+    ],
     "checkver": {
         "github": "https://github.com/algono/ferribak"
     },

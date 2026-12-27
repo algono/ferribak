@@ -54,7 +54,7 @@ jobs:
         run: |
           $version = $env:GITHUB_REF_NAME -replace '^v', ''
           $archive = "ferribak-$version-windows-x86_64.zip"
-          Compress-Archive -Path "target\${{ matrix.target }}\release\ferribak.exe", LICENSE-MIT, LICENSE-APACHE -DestinationPath $archive
+          Compress-Archive -Path "target\${{ matrix.target }}\release\ferribak.exe", "target\${{ matrix.target }}\release\fbk.exe", LICENSE-MIT, LICENSE-APACHE -DestinationPath $archive
           $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
           Set-Content -Path "$archive.sha256" -Value $hash -Encoding ascii -NoNewline
           New-Item -ItemType Directory -Force -Path dist | Out-Null
@@ -67,7 +67,7 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           archive="ferribak-${version}-linux-${{ matrix.arch }}.tar.gz"
           mkdir -p dist
-          tar -czf "dist/${archive}" -C "target/${{ matrix.target }}/release" ferribak -C "$PWD" LICENSE-MIT LICENSE-APACHE
+          tar -czf "dist/${archive}" -C "target/${{ matrix.target }}/release" ferribak fbk -C "$PWD" LICENSE-MIT LICENSE-APACHE
           sha256sum "dist/${archive}" | awk '{print $1}' | tr -d '\n' > "dist/${archive}.sha256"
 
       - uses: actions/upload-artifact@v4

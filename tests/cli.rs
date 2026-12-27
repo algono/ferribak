@@ -213,6 +213,23 @@ fn assert_tree_has_no_token(dir: &Path) {
 }
 
 #[test]
+fn fbk_is_an_alias_of_ferribak() {
+    let stdout = |binary: &str, arg: &str| {
+        let output = Command::new(binary).arg(arg).output().unwrap();
+        assert_code(&output, 0);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let ferribak = env!("CARGO_BIN_EXE_ferribak");
+    let fbk = env!("CARGO_BIN_EXE_fbk");
+
+    // Usage shows the name typed; the version still names the program.
+    let suffix = std::env::consts::EXE_SUFFIX;
+    assert!(stdout(fbk, "--help").contains(&format!("Usage: fbk{suffix} ")));
+    assert_eq!(stdout(fbk, "--version"), stdout(ferribak, "--version"));
+    assert_eq!(stdout(fbk, "config"), stdout(ferribak, "config"));
+}
+
+#[test]
 fn backs_up_updates_and_rotates() {
     let fixture = Fixture::new();
     fixture.create_remote("me/one");
