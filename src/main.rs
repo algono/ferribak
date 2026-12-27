@@ -92,7 +92,7 @@ fn run(cli: &Cli) -> Result<u8> {
             Ok(SUCCESS)
         }
         Commands::List(output) => {
-            let provider = GitHub::new(&config.github, config::load_token(&config.github)?);
+            let mut provider = GitHub::new(&config.github, config::load_tokens(&config.github)?);
             let repos = provider
                 .discover()?
                 .iter()
@@ -109,13 +109,16 @@ fn run(cli: &Cli) -> Result<u8> {
         Commands::Run(args) => {
             shutdown::install();
             git::check_available()?;
-            let token = config::load_token(&config.github)?;
-            let provider = GitHub::new(&config.github, token.clone());
+            let tokens = config::load_tokens(&config.github)?;
             // Network first: a failure here does not wake the disk.
             let shared = Arc::clone(&config);
-            let discovered = shutdown::unless_interrupted(move || {
-                GitHub::new(&shared.github, token).discover()
+            let loaded = tokens.clone();
+            let (discovered, routes) = shutdown::unless_interrupted(move || {
+                let mut provider = GitHub::new(&shared.github, loaded);
+                let repos = provider.discover()?;
+                Ok((repos, provider.into_routes()))
             })?;
+            let provider = GitHub::new(&config.github, tokens).with_routes(routes);
             let repos = restrict(discovered, &args.repos)?;
             let (destination, _lock) = open_destination(&config)?;
             let reports = Engine {

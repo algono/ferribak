@@ -10,7 +10,7 @@ pub trait Provider {
     /// Portable directory name that separates this host's backups from others.
     fn host_key(&self) -> String;
     /// Selected repositories, without duplicates. Errors are fatal for the whole run.
-    fn discover(&self) -> Result<Vec<RepoId>>;
+    fn discover(&mut self) -> Result<Vec<RepoId>>;
     fn remote(&self, repo: &RepoId) -> Remote;
 }
 

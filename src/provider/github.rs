@@ -1,7 +1,7 @@
 use super::{GitAuth, Provider, Remote, RepoId, wildcard_match};
 use crate::{
-    config::{Discovery, GitHub as Config, TOKEN_VARIABLES},
-    log::{self, BASIC_AUTH_USERNAME, Secret},
+    config::{Discovery, GitHub as Config, Token, token_sources},
+    log::{self, BASIC_AUTH_USERNAME},
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -10,14 +10,22 @@ use std::{
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use ureq::{Agent, http::HeaderMap};
+use ureq::{
+    Agent, Body,
+    http::{HeaderMap, Response},
+};
 
 const ATTEMPTS: u32 = 4;
 const MAX_RATE_LIMIT_WAIT: u64 = 60;
 
+/// Which token, by position, reads each repository; keyed by `RepoId::key`.
+pub type Routes = BTreeMap<(String, String), usize>;
+
 pub struct GitHub<'a> {
     config: &'a Config,
-    token: Option<Secret>,
+    tokens: Vec<Token>,
+    /// Filled by `discover`; repositories not listed use the first token.
+    routes: Routes,
     agent: Agent,
 }
 
@@ -29,57 +37,88 @@ struct ApiRepo {
 }
 
 impl<'a> GitHub<'a> {
-    pub fn new(config: &'a Config, token: Option<Secret>) -> Self {
+    pub fn new(config: &'a Config, tokens: Vec<Token>) -> Self {
         let agent = Agent::config_builder()
             .user_agent(concat!("ferribak/", env!("CARGO_PKG_VERSION")))
             .http_status_as_error(false)
-            // The endpoints used here do not redirect; never forward the token.
+            // Never forward the token. Only a renamed repository redirects here.
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(60)))
             .build()
             .new_agent();
         Self {
             config,
-            token,
+            tokens,
+            routes: Routes::new(),
             agent,
         }
     }
 
-    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<(T, HeaderMap)> {
+    /// What `discover` learned, to hand to another instance with the same tokens.
+    pub fn into_routes(self) -> Routes {
+        self.routes
+    }
+
+    pub fn with_routes(mut self, routes: Routes) -> Self {
+        self.routes = routes;
+        self
+    }
+
+    fn token_for(&self, repo: &RepoId) -> Option<&Token> {
+        let index = self.routes.get(&repo.key()).copied().unwrap_or(0);
+        self.tokens.get(index)
+    }
+
+    fn get<T: DeserializeOwned>(&self, path: &str, token: &Token) -> Result<(T, HeaderMap)> {
         let url = format!("{}{path}", self.config.api_url.as_str());
+        let mut response = self.send(&url, token)?;
+        match response.status().as_u16() {
+            200 => {
+                let headers = response.headers().clone();
+                let body = response
+                    .body_mut()
+                    .read_json()
+                    .with_context(|| format!("Unexpected response from {url}"))?;
+                Ok((body, headers))
+            }
+            status @ (403 | 429) => bail!("GitHub denied access to {url} (HTTP {status})"),
+            status => bail!("GitHub returned HTTP {status} for {url}"),
+        }
+    }
+
+    /// Sends a GET, retrying failures that may pass. Other answers, except a rejected
+    /// token, are for the caller to judge.
+    fn send(&self, url: &str, token: &Token) -> Result<Response<Body>> {
         let mut attempt = 1;
         loop {
             log::debug(format_args!("GET {url} (attempt {attempt})"));
-            let mut request = self
+            let request = self
                 .agent
-                .get(&url)
+                .get(url)
                 .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28");
-            if let Some(token) = &self.token {
-                request = request.header("Authorization", format!("Bearer {}", token.expose()));
-            }
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .header("Authorization", format!("Bearer {}", token.secret.expose()));
             let (error, wait) = match request.call() {
-                Ok(mut response) => {
+                Ok(response) => {
                     let status = response.status().as_u16();
                     match status {
-                        200 => {
-                            let headers = response.headers().clone();
-                            let body = response
-                                .body_mut()
-                                .read_json()
-                                .with_context(|| format!("Unexpected response from {url}"))?;
-                            return Ok((body, headers));
-                        }
-                        401 => bail!("GitHub rejected the token (HTTP 401)"),
+                        401 => bail!(
+                            "GitHub rejected the token from {} (HTTP 401); tokens are read from {}",
+                            token.source,
+                            token_sources()
+                        ),
                         403 | 429 => match rate_limit_wait(response.headers()) {
                             Some(wait) if wait <= MAX_RATE_LIMIT_WAIT => {
                                 (format!("rate limited (HTTP {status})"), wait)
                             }
-                            Some(_) => bail!("GitHub API rate limit exceeded (HTTP {status})"),
-                            None => bail!("GitHub denied access to {url} (HTTP {status})"),
+                            Some(_) => bail!(
+                                "GitHub API rate limit exceeded (HTTP {status}) for the token from {}",
+                                token.source
+                            ),
+                            None => return Ok(response),
                         },
                         500..=599 => (format!("HTTP {status}"), 1 << attempt),
-                        _ => bail!("GitHub returned HTTP {status} for {url}"),
+                        _ => return Ok(response),
                     }
                 }
                 Err(error) => (error.to_string(), 1 << attempt),
@@ -93,7 +132,33 @@ impl<'a> GitHub<'a> {
         }
     }
 
-    fn list_accessible(&self) -> Result<Vec<ApiRepo>> {
+    fn can_see(&self, repo: &RepoId, token: &Token) -> Result<bool> {
+        let url = format!("{}/repos/{repo}", self.config.api_url.as_str());
+        match self.send(&url, token)?.status().as_u16() {
+            // A redirect means the repository was renamed or moved; Git follows it.
+            200 | 301 | 302 | 307 => Ok(true),
+            403 | 404 | 451 => Ok(false),
+            status => bail!("GitHub returned HTTP {status} for {url}"),
+        }
+    }
+
+    /// Picks a token for a configured repository that no listing returned.
+    fn route(&self, repo: &RepoId) -> Result<usize> {
+        for (index, token) in self.tokens.iter().enumerate() {
+            if self.can_see(repo, token)? {
+                log::debug(format_args!(
+                    "{repo}: using the token from {}",
+                    token.source
+                ));
+                return Ok(index);
+            }
+        }
+        // Left to fail on its own, without stopping the other repositories.
+        log::warn(format_args!("no token can see {repo}"));
+        Ok(0)
+    }
+
+    fn list_accessible(&self, token: &Token) -> Result<Vec<ApiRepo>> {
         let discovery = &self.config.discovery;
         let affiliation = discovery
             .affiliation
@@ -103,10 +168,11 @@ impl<'a> GitHub<'a> {
             .join(",");
         let mut repos = Vec::new();
         for page in 1.. {
-            let (batch, headers): (Vec<ApiRepo>, _) = self.get(&format!(
+            let path = format!(
                 "/user/repos?per_page=100&sort=full_name&affiliation={affiliation}&visibility={}&page={page}",
                 discovery.visibility.as_str()
-            ))?;
+            );
+            let (batch, headers): (Vec<ApiRepo>, _) = self.get(&path, token)?;
             let empty = batch.is_empty();
             repos.extend(batch);
             // Link only signals that more pages exist; its URL is never followed.
@@ -133,37 +199,60 @@ impl Provider for GitHub<'_> {
             )
     }
 
-    fn discover(&self) -> Result<Vec<RepoId>> {
+    fn discover(&mut self) -> Result<Vec<RepoId>> {
         let mut selected = BTreeMap::new();
+        let mut routes = Routes::new();
         if self.config.discovery.enabled {
-            if self.token.is_none() {
-                bail!(
-                    "Discovery needs a token: set {} or github.token_file",
-                    TOKEN_VARIABLES.join(", ")
-                );
+            if self.tokens.is_empty() {
+                bail!("Discovery needs a token: set {}", token_sources());
             }
-            let found = self.list_accessible().context("Discovery failed")?;
-            log::debug(format_args!(
-                "the API returned {} repositories",
-                found.len()
-            ));
-            for repo in found {
-                if is_selected(&self.config.discovery, &repo) {
-                    let id = RepoId::parse(&repo.full_name).map_err(anyhow::Error::msg)?;
-                    selected.insert(id.key(), id);
+            for (index, token) in self.tokens.iter().enumerate() {
+                let found = self
+                    .list_accessible(token)
+                    .with_context(|| format!("Discovery failed for {}", token.source))?;
+                log::debug(format_args!(
+                    "the API returned {} repositories for {}",
+                    found.len(),
+                    token.source
+                ));
+                if found.is_empty() && self.tokens.len() > 1 {
+                    log::warn(format_args!(
+                        "the token from {} lists no repositories; check its permissions and github.discovery.affiliation",
+                        token.source
+                    ));
+                }
+                for repo in found {
+                    if is_selected(&self.config.discovery, &repo) {
+                        let id = RepoId::parse(&repo.full_name).map_err(anyhow::Error::msg)?;
+                        // The first token that lists a repository reads it.
+                        routes.entry(id.key()).or_insert(index);
+                        selected.entry(id.key()).or_insert(id);
+                    }
                 }
             }
-        } else if self.token.is_some() {
+        } else {
             // Fails early on an expired token instead of once per repository.
-            self.get::<serde::de::IgnoredAny>("/rate_limit")
-                .context("Could not validate the token")?;
+            for token in &self.tokens {
+                self.get::<serde::de::IgnoredAny>("/rate_limit", token)
+                    .with_context(|| {
+                        format!("Could not validate the token from {}", token.source)
+                    })?;
+            }
         }
         for id in &self.config.repos {
             selected.entry(id.key()).or_insert_with(|| id.clone());
+            // With one token there is nothing to choose; file:// remotes use none.
+            if self.tokens.len() > 1
+                && !self.config.web_url.is_file()
+                && !routes.contains_key(&id.key())
+            {
+                routes.insert(id.key(), self.route(id)?);
+            }
         }
         if selected.is_empty() {
             bail!("No repositories selected; check the discovery filters and token permissions");
         }
+        self.routes = routes;
         Ok(selected.into_values().collect())
     }
 
@@ -172,13 +261,12 @@ impl Provider for GitHub<'_> {
         Remote {
             url: format!("{}/{repo}.git", web_url.as_str()),
             auth: self
-                .token
-                .clone()
+                .token_for(repo)
                 .filter(|_| !web_url.is_file())
                 .map(|token| GitAuth {
                     origin: web_url.origin().to_owned(),
                     username: BASIC_AUTH_USERNAME,
-                    token,
+                    token: token.secret.clone(),
                 }),
         }
     }
@@ -349,11 +437,12 @@ mod tests {
     fn missing_token_error_names_every_source() {
         let mut config = Config::default();
         config.discovery.enabled = true;
-        let error = GitHub::new(&config, None)
+        let error = GitHub::new(&config, Vec::new())
             .discover()
             .unwrap_err()
             .to_string();
-        for source in TOKEN_VARIABLES.iter().chain([&"github.token_file"]) {
+        let files = ["github.token_file", "github.token_files"];
+        for source in crate::config::TOKEN_VARIABLES.iter().chain(&files) {
             assert!(error.contains(source), "{error}");
         }
     }

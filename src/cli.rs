@@ -6,7 +6,7 @@ use std::path::PathBuf;
     version,
     about,
     after_help = "Exit codes: 0 success, 1 some repositories failed, 2 fatal/config/auth/lock error or interrupted.\n\
-                  Tokens are read from FERRIBAK_GITHUB_TOKEN, GH_TOKEN, GITHUB_TOKEN or github.token_file."
+                  Tokens are read from FERRIBAK_GITHUB_TOKEN, GH_TOKEN, GITHUB_TOKEN or github.token_file, plus every file in github.token_files."
 )]
 pub struct Cli {
     /// Configuration file (default: the path printed by `ferribak config`)

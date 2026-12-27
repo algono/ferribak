@@ -25,10 +25,11 @@ impl Secret {
     /// Wraps the value and registers it, also as sent by HTTP Basic, for redaction.
     pub fn new(value: String) -> Self {
         let basic = base64(format!("{BASIC_AUTH_USERNAME}:{value}").as_bytes());
-        SECRETS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend([value.clone(), basic]);
+        let mut secrets = SECRETS.lock().unwrap_or_else(PoisonError::into_inner);
+        secrets.extend([value.clone(), basic]);
+        // Longest first: masking a secret contained in another would expose the rest.
+        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        drop(secrets);
         Self(value)
     }
 
@@ -144,6 +145,13 @@ mod tests {
             redact("fatal: 'https://user:pw@github.com/a/b' and https://x.y/@z"),
             format!("fatal: 'https://{MASK}@github.com/a/b' and https://x.y/@z")
         );
+    }
+
+    #[test]
+    fn redacts_secrets_that_contain_one_another() {
+        let _short = Secret::new("opaque-overlap".into());
+        let _long = Secret::new("opaque-overlap-and-more".into());
+        assert_eq!(redact("opaque-overlap-and-more"), MASK);
     }
 
     #[test]

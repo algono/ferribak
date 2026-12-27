@@ -15,6 +15,11 @@ use tempfile::TempDir;
 const TOKEN: &str = "integration-token-0123456789";
 /// base64("x-access-token:" + TOKEN)
 const BASIC: &str = "eC1hY2Nlc3MtdG9rZW46aW50ZWdyYXRpb24tdG9rZW4tMDEyMzQ1Njc4OQ==";
+/// A second token, which only reaches the organization's repositories.
+const ORG_TOKEN: &str = "organization-token-9876543210";
+/// base64("x-access-token:" + ORG_TOKEN)
+const ORG_BASIC: &str = "eC1hY2Nlc3MtdG9rZW46b3JnYW5pemF0aW9uLXRva2VuLTk4NzY1NDMyMTA=";
+const SECRETS: [&str; 4] = [TOKEN, BASIC, ORG_TOKEN, ORG_BASIC];
 
 struct Fixture {
     dir: TempDir,
@@ -190,7 +195,7 @@ fn assert_code(output: &Output, code: i32) {
 fn assert_no_token(output: &Output) {
     for stream in [&output.stdout, &output.stderr] {
         let text = String::from_utf8_lossy(stream);
-        assert!(!text.contains(TOKEN) && !text.contains(BASIC), "{text}");
+        assert!(SECRETS.iter().all(|s| !text.contains(s)), "{text}");
     }
 }
 
@@ -201,7 +206,7 @@ fn assert_tree_has_no_token(dir: &Path) {
             assert_tree_has_no_token(&path);
         } else {
             let bytes = fs::read(&path).unwrap();
-            for secret in [TOKEN, BASIC] {
+            for secret in SECRETS {
                 assert!(
                     !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
                     "{}",
@@ -549,10 +554,13 @@ fn debug_explains_the_run_on_stderr_only() {
 #[test]
 fn misplaced_token_is_not_printed() {
     let fixture = Fixture::new();
-    fixture.configure(&format!("token = \"{TOKEN}\""), "");
-    let output = fixture.run(&["run", "--json"]);
-    assert_code(&output, 2);
-    assert_no_token(&output);
+    // An unknown key, and a string where a list belongs.
+    for key in ["token", "token_files"] {
+        fixture.configure(&format!("{key} = \"{TOKEN}\""), "");
+        let output = fixture.run(&["run", "--json"]);
+        assert_code(&output, 2);
+        assert_no_token(&output);
+    }
 }
 
 #[test]
@@ -618,7 +626,117 @@ fn authenticates_over_http_without_leaking_the_token() {
     assert_code(&fixture.run(&["list"]), 2);
 }
 
-/// Serves two pages of `/user/repos` and static files, all behind authentication.
+/// Remotes for both tokens, and a configuration that reads the second one from a file.
+fn two_tokens(github: &str) -> (Fixture, Server) {
+    let fixture = Fixture::new();
+    for repo in ["me/one", "me/two", "org/app"] {
+        fixture.create_remote(repo);
+        fixture.commit(repo, "main", repo);
+        fixture.git(&fixture.remote(repo), &["update-server-info"]);
+    }
+    let server = Server::start(fixture.path("remotes"));
+    fs::write(fixture.path("org-token"), ORG_TOKEN).unwrap();
+    // The same token as the environment's, which must not be used twice.
+    fs::write(fixture.path("duplicate"), TOKEN).unwrap();
+    fixture.configure(
+        &format!(
+            "api_url = \"{0}/api\"\nweb_url = \"{0}\"\n\
+             token_files = [\"{1}\", \"{2}\"]\n{github}",
+            server.url,
+            slashes(&fixture.path("duplicate")),
+            slashes(&fixture.path("org-token")),
+        ),
+        "",
+    );
+    fixture.init();
+    (fixture, server)
+}
+
+#[test]
+fn discovers_with_several_tokens_without_duplicates_or_leaks() {
+    let (fixture, server) = two_tokens(
+        "[github.discovery]\nenabled = true\naffiliation = [\"owner\", \"organization_member\"]\nexclude = [\"*/skip-*\"]",
+    );
+
+    let output = fixture.run_with_token(&["list"], Some(TOKEN));
+    assert_code(&output, 0);
+    assert_eq!(output.stdout, b"me/one\nme/two\norg/app\n");
+
+    let output = fixture
+        .command(&["--debug", "run", "--json"], Some(TOKEN))
+        .env("GIT_TRACE_CURL", "1")
+        .env("GIT_TRACE_REDACT", "0")
+        .output()
+        .unwrap();
+    assert_code(&output, 0);
+    assert_no_token(&output);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["repos"].as_array().unwrap().len(), 3);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("&affiliation=owner,organization_member&"));
+    assert_eq!(stderr.matches("debug: using the token from ").count(), 2);
+    let host = server.url.trim_start_matches("http://").replace(':', "_");
+    for repo in ["me/one", "me/two", "org/app"] {
+        let mirror = fixture.mirror(&host, repo);
+        assert_eq!(
+            fixture.git(&mirror, &["log", "-1", "--format=%s", "main"]),
+            repo
+        );
+        let bundles = fixture.destination().join("bundles").join(&host).join(repo);
+        // One bundle and its manifest.
+        assert_eq!(fs::read_dir(bundles).unwrap().count(), 2);
+    }
+    assert_tree_has_no_token(&fixture.destination());
+    assert!(!fixture.path("stored-credentials").exists());
+}
+
+#[test]
+fn picks_a_token_for_each_configured_repository() {
+    let (fixture, server) = two_tokens("repos = [\"me/one\", \"org/app\", \"org/absent\"]");
+
+    let output = fixture.run_with_token(&["--debug", "run", "--json"], Some(TOKEN));
+    // A repository no token can see fails alone.
+    assert_code(&output, 1);
+    assert_no_token(&output);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["repos"][0]["status"], "updated");
+    assert_eq!(report["repos"][1]["status"], "failed");
+    assert_eq!(report["repos"][2]["status"], "updated");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no token can see org/absent"));
+    assert!(server.saw(&format!("Basic {ORG_BASIC}")));
+}
+
+#[test]
+fn an_unusable_additional_token_is_fatal_and_not_printed() {
+    let (fixture, _server) = two_tokens("[github.discovery]\nenabled = true");
+    fs::write(fixture.path("org-token"), "revoked-token-555").unwrap();
+
+    let output = fixture.run_with_token(&["run", "--json"], Some(TOKEN));
+    assert_code(&output, 2);
+    assert_no_token(&output);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let error = report["error"].as_str().unwrap();
+    for expected in [
+        "HTTP 401",
+        "org-token",
+        "FERRIBAK_GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "github.token_file",
+        "github.token_files",
+    ] {
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("revoked-token-555"));
+
+    fs::remove_file(fixture.path("org-token")).unwrap();
+    let output = fixture.run_with_token(&["list"], Some(TOKEN));
+    assert_code(&output, 2);
+    assert_no_token(&output);
+}
+
+/// Serves `/user/repos`, `/repos/OWNER/NAME` and static files, all behind authentication.
+/// Each of the two tokens reaches only its own repositories.
 struct Server {
     url: String,
     credentials: Arc<Mutex<Vec<String>>>,
@@ -672,8 +790,22 @@ fn serve(mut stream: TcpStream, root: &Path, log: &Mutex<Vec<String>>) -> std::i
     };
 
     let (status, headers, body) = if path.starts_with("/api/") {
-        if authorization != format!("Bearer {TOKEN}") {
+        let organization = authorization == format!("Bearer {ORG_TOKEN}");
+        if !organization && authorization != format!("Bearer {TOKEN}") {
             ("401 Unauthorized", "", Vec::new())
+        } else if let Some(name) = path.strip_prefix("/api/repos/") {
+            if name != "org/absent" && name.starts_with("org/") == organization {
+                ("200 OK", "", b"{}".to_vec())
+            } else {
+                ("404 Not Found", "", Vec::new())
+            }
+        } else if organization {
+            // `Me/Two` is shared with the other token, in another case.
+            let body = format!(
+                "[{{\"full_name\":\"org/app\",\"fork\":false,\"archived\":false}},{}]",
+                repo("two", false).replace("me/two", "Me/Two")
+            );
+            ("200 OK", "", body.into_bytes())
         } else if query.ends_with("&page=2") {
             let body = format!("[{},{}]", repo("two", false), repo("skip-this", false));
             ("200 OK", "", body.into_bytes())
@@ -682,7 +814,16 @@ fn serve(mut stream: TcpStream, root: &Path, log: &Mutex<Vec<String>>) -> std::i
             let next = "Link: <http://elsewhere.invalid/>; rel=\"next\"\r\n";
             ("200 OK", next, body.into_bytes())
         }
-    } else if authorization != format!("Basic {BASIC}") {
+    } else if authorization
+        != format!(
+            "Basic {}",
+            if path.starts_with("/org/") {
+                ORG_BASIC
+            } else {
+                BASIC
+            }
+        )
+    {
         let challenge = "WWW-Authenticate: Basic realm=\"git\"\r\n";
         ("401 Unauthorized", challenge, Vec::new())
     } else {

@@ -101,7 +101,7 @@ ferribak verify           # re-check everything stored, offline
 
 `--config PATH` and `--debug` work with every command; `list`, `run` and `verify` accept `--json`. Reports go to stdout and everything else to stderr.
 
-To troubleshoot, add `--debug`: it prints the paths, backup mode and token source (never the token), API requests, `git` commands and their failure statuses, disk wait retries and snapshot decisions.
+To troubleshoot, add `--debug`: it prints the paths, backup mode and token sources (never the tokens), API requests, `git` commands and their failure statuses, disk wait retries and snapshot decisions.
 
 | Exit code | Meaning |
 | :--- | :--- |
@@ -117,6 +117,7 @@ On Linux, `SIGINT` (Ctrl-C), `SIGTERM`, `SIGHUP` and `SIGQUIT` stop `run` and `v
 [github]
 repos = ["me/project"]                    # always included
 token_file = "/home/me/.config/ferribak/token"
+token_files = ["/home/me/.config/ferribak/token-my-org"]  # optional, more tokens
 
 [github.discovery]
 enabled = true                            # default: false
@@ -139,6 +140,20 @@ wait_secs = 30                            # time for the disk to mount
 On Windows, write paths as `'D:\Backups'` or `"D:/Backups"`.
 
 The token comes from `FERRIBAK_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` or `token_file`, in that order. It is optional for public repositories in `repos`. A fine-grained token needs read-only **Contents** and **Metadata** access. There is no token flag, because arguments are visible to other users.
+
+### Several tokens and organizations
+
+A fine-grained token covers one owner (you or one organization). To back up several, create one token per owner, save each in its own file (`chmod 600`) and list the files in `token_files`. They are used in addition to the token above, which comes first; a repeated token is used once.
+
+Discovery lists repositories with every token and merges the results. The default `affiliation` is only `owner`, so add `organization_member` to include organization repositories:
+
+```toml
+[github.discovery]
+enabled = true
+affiliation = ["owner", "organization_member"]
+```
+
+Each repository is read with the first token that lists it. For one in `repos` that no token lists, the first token that can see it is used. Give every token **Contents** access to what it can see, or an earlier token may be chosen and fail to fetch. A rejected or unreadable token stops the whole run.
 
 New snapshots are only created when a ref (branch, tag or pull request) or the default branch changes. Mirrors follow the remote, including deletions and force-pushes; older bundles are what protect against those. If a remote loses all its refs, the existing backup is kept and the repository is reported as failed.
 

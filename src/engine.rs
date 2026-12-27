@@ -339,7 +339,7 @@ mod tests {
         let destination = LocalDestination::open(dir.path(), Duration::ZERO).unwrap();
         let _lock = destination.lock().unwrap();
         let config = GitHubConfig::default();
-        let provider = GitHub::new(&config, None);
+        let provider = GitHub::new(&config, Vec::new());
         let engine = Engine {
             provider: &provider,
             destination: &destination,

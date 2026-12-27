@@ -28,6 +28,8 @@ pub struct GitHub {
     /// Always backed up, regardless of the discovery filters.
     pub repos: Vec<RepoId>,
     pub token_file: Option<PathBuf>,
+    /// Further tokens, e.g. one fine-grained token per organization.
+    pub token_files: Vec<PathBuf>,
     pub api_url: BaseUrl,
     pub web_url: BaseUrl,
     pub discovery: Discovery,
@@ -38,6 +40,7 @@ impl Default for GitHub {
         Self {
             repos: Vec::new(),
             token_file: None,
+            token_files: Vec::new(),
             api_url: BaseUrl("https://api.github.com".into()),
             web_url: BaseUrl("https://github.com".into()),
             discovery: Discovery::default(),
@@ -226,7 +229,7 @@ fn parse(text: &str) -> Result<Config> {
             .span()
             .and_then(|span| text.get(..span.start))
             .map_or(1, |before| before.matches('\n').count() + 1);
-        anyhow::anyhow!("line {line}: {}", error.message())
+        anyhow::anyhow!("line {line}: {}", without_values(error.message()))
     })?;
     ensure!(
         config.destination.path.is_absolute(),
@@ -247,24 +250,69 @@ fn parse(text: &str) -> Result<Config> {
     Ok(config)
 }
 
+/// A token and where it came from, for diagnostics.
+#[derive(Clone, Debug)]
+pub struct Token {
+    pub source: String,
+    pub secret: Secret,
+}
+
+/// Every place a token can come from.
+pub fn token_sources() -> String {
+    format!(
+        "{}, github.token_file or github.token_files",
+        TOKEN_VARIABLES.join(", ")
+    )
+}
+
+/// The primary token (an environment variable, else `token_file`) followed by those in
+/// `token_files`, without repeated values. Loading a token registers it for redaction.
+pub fn load_tokens(github: &GitHub) -> Result<Vec<Token>> {
+    let mut tokens: Vec<Token> = Vec::new();
+    let primary = load_primary_token(github)?;
+    let others = github.token_files.iter().map(|path| {
+        let source = format!("token_files entry {}", path.display());
+        read_token_file(path, source)
+    });
+    for token in primary.map(Ok).into_iter().chain(others) {
+        let token = token?;
+        if tokens
+            .iter()
+            .all(|known| known.secret.expose() != token.secret.expose())
+        {
+            log::debug(format_args!("using the token from {}", token.source));
+            tokens.push(token);
+        }
+    }
+    if tokens.is_empty() {
+        log::debug("no token configured");
+    }
+    Ok(tokens)
+}
+
 /// Environment variables take precedence over `token_file`.
-pub fn load_token(github: &GitHub) -> Result<Option<Secret>> {
+fn load_primary_token(github: &GitHub) -> Result<Option<Token>> {
     for name in TOKEN_VARIABLES {
         if let Ok(value) = std::env::var(name)
             && !value.trim().is_empty()
         {
-            log::debug(format_args!("using the token from {name}"));
-            return validate_token(&value, name).map(Some);
+            return Ok(Some(Token {
+                source: name.to_owned(),
+                secret: validate_token(&value, name)?,
+            }));
         }
     }
-    let Some(path) = &github.token_file else {
-        log::debug("no token configured");
-        return Ok(None);
-    };
-    log::debug(format_args!(
-        "using the token from token_file {}",
-        path.display()
-    ));
+    github
+        .token_file
+        .as_ref()
+        .map(|path| {
+            let source = format!("token_file {}", path.display());
+            read_token_file(path, source)
+        })
+        .transpose()
+}
+
+fn read_token_file(path: &Path, source: String) -> Result<Token> {
     let value = fs::read_to_string(path)
         .with_context(|| format!("Could not read token file {}", path.display()))?;
     #[cfg(unix)]
@@ -277,7 +325,19 @@ pub fn load_token(github: &GitHub) -> Result<Option<Secret>> {
             ));
         }
     }
-    validate_token(&value, "github.token_file").map(Some)
+    let secret = validate_token(&value, &source)?;
+    Ok(Token { source, secret })
+}
+
+/// serde quotes a string of the wrong type, which could be a misplaced token.
+fn without_values(message: &str) -> String {
+    match (
+        message.split_once("string \""),
+        message.rsplit_once("\", expected"),
+    ) {
+        (Some((before, _)), Some((_, after))) => format!("{before}string, expected{after}"),
+        _ => message.to_owned(),
+    }
 }
 
 fn validate_token(value: &str, source: &str) -> Result<Secret> {

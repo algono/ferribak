@@ -44,6 +44,8 @@ On Unix, a signal handler only stores the signal number. `run` and `verify` poll
 
 ## Credentials
 
+There may be several tokens. `discover` records which one reads each repository, and `remote` hands Git only that one.
+
 Git gets the token through `GIT_ASKPASS`, which points back to this executable. The token lives in the environment of that Git process tree, never in arguments, URLs or Git configuration. The helper answers only for the configured origin, and configured credential helpers are disabled so that none stores the token. `url.*.insteadOf` rules are overridden for authenticated URLs, so they cannot divert a transfer away from the token; other Git settings, such as proxies and CA certificates, still apply. Git's trace variables stay usable because Git redacts `Authorization` headers unless `GIT_TRACE_REDACT` disables it, and that variable is removed. Processes of the same user, and root, can still read a process's environment.
 
 ## Left out as over-engineering
