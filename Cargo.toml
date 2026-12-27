@@ -1,0 +1,21 @@
+[package]
+name = "ferribak"
+version = "0.1.0"
+description = "Automated, verified backups of GitHub repositories"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/algono/ferribak"
+edition = "2024"
+rust-version = "1.89"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+toml = "1"
+ureq = { version = "3.6", features = ["json"] }
+
+[dev-dependencies]
+tempfile = "3"

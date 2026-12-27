@@ -1,0 +1,533 @@
+//! End-to-end tests against local Git repositories and a loopback HTTP server.
+
+use serde_json::Value;
+use std::{
+    fs::{self, File},
+    io::{BufRead, BufReader, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::{Arc, Mutex},
+    thread,
+};
+use tempfile::TempDir;
+
+const TOKEN: &str = "integration-token-0123456789";
+/// base64("x-access-token:" + TOKEN)
+const BASIC: &str = "eC1hY2Nlc3MtdG9rZW46aW50ZWdyYXRpb24tdG9rZW4tMDEyMzQ1Njc4OQ==";
+
+struct Fixture {
+    dir: TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let fixture = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        fs::create_dir_all(fixture.destination()).unwrap();
+        // A storing helper must never receive the token.
+        fs::write(
+            fixture.path("gitconfig"),
+            format!(
+                "[user]\nname = Test\nemail = test@example.com\n[init]\ndefaultBranch = main\n\
+                 [credential]\nhelper = store --file='{0}'\n\
+                 [credential \"http://127.0.0.1:*\"]\nhelper = store --file='{0}'\n",
+                slashes(&fixture.path("stored-credentials"))
+            ),
+        )
+        .unwrap();
+        fixture
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn destination(&self) -> PathBuf {
+        self.path("disk")
+    }
+
+    fn mirror(&self, host: &str, repo: &str) -> PathBuf {
+        self.destination()
+            .join("mirrors")
+            .join(host)
+            .join(format!("{repo}.git"))
+    }
+
+    fn bundles(&self, repo: &str) -> Vec<PathBuf> {
+        let dir = self.destination().join("bundles").join("local").join(repo);
+        let mut files = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "bundle"))
+            .collect::<Vec<_>>();
+        files.sort();
+        files
+    }
+
+    fn git(&self, dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", self.path("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn remote(&self, repo: &str) -> PathBuf {
+        self.path("remotes").join(format!("{repo}.git"))
+    }
+
+    fn create_remote(&self, repo: &str) {
+        let path = self.remote(repo);
+        fs::create_dir_all(&path).unwrap();
+        self.git(&path, &["init", "--quiet", "--bare"]);
+    }
+
+    /// Adds a commit to `branch` and returns its id.
+    fn commit(&self, repo: &str, branch: &str, message: &str) -> String {
+        let clone = tempfile::tempdir_in(self.dir.path()).unwrap();
+        let work = clone.path();
+        let remote = self.remote(repo);
+        self.git(work, &["clone", "--quiet", remote.to_str().unwrap(), "."]);
+        self.git(work, &["checkout", "--quiet", "-B", branch]);
+        fs::write(work.join("file.txt"), message).unwrap();
+        self.git(work, &["add", "."]);
+        self.git(work, &["commit", "--quiet", "-m", message]);
+        self.git(work, &["push", "--quiet", "origin", branch]);
+        self.git(work, &["rev-parse", "HEAD"])
+    }
+
+    fn configure(&self, github: &str, backup: &str) {
+        fs::write(
+            self.path("config.toml"),
+            format!(
+                "[github]\n{github}\n[backup]\n{backup}\n\
+                 [destination]\npath = \"{}\"\nwait_secs = 0\n",
+                slashes(&self.destination())
+            ),
+        )
+        .unwrap();
+    }
+
+    /// Selects repositories served from the local file system.
+    fn configure_local(&self, repos: &[&str], backup: &str) {
+        let remotes = slashes(&self.path("remotes"));
+        self.configure(
+            &format!(
+                "web_url = \"file:///{}\"\nrepos = {repos:?}",
+                remotes.trim_start_matches('/')
+            ),
+            backup,
+        );
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.run_with_token(args, None)
+    }
+
+    fn run_with_token(&self, args: &[&str], token: Option<&str>) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ferribak"));
+        command
+            .arg("--config")
+            .arg(self.path("config.toml"))
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", self.path("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        for name in [
+            "FERRIBAK_GITHUB_TOKEN",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "http_proxy",
+            "HTTP_PROXY",
+            "all_proxy",
+            "ALL_PROXY",
+        ] {
+            command.env_remove(name);
+        }
+        if let Some(token) = token {
+            command.env("FERRIBAK_GITHUB_TOKEN", token);
+        }
+        command.output().unwrap()
+    }
+
+    fn init(&self) {
+        assert_code(&self.run(&["init"]), 0);
+    }
+
+    #[track_caller]
+    fn run_json(&self, code: i32) -> Value {
+        let output = self.run(&["run", "--json"]);
+        assert_code(&output, code);
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+}
+
+fn slashes(path: &Path) -> String {
+    path.to_str().unwrap().replace('\\', "/")
+}
+
+#[track_caller]
+fn assert_code(output: &Output, code: i32) {
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn assert_no_token(output: &Output) {
+    for stream in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        assert!(!text.contains(TOKEN) && !text.contains(BASIC), "{text}");
+    }
+}
+
+fn assert_tree_has_no_token(dir: &Path) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            assert_tree_has_no_token(&path);
+        } else {
+            let bytes = fs::read(&path).unwrap();
+            for secret in [TOKEN, BASIC] {
+                assert!(
+                    !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn backs_up_updates_and_rotates() {
+    let fixture = Fixture::new();
+    fixture.create_remote("me/one");
+    fixture.commit("me/one", "main", "first");
+    fixture.configure_local(&["me/one"], "keep_last = 2");
+    fixture.init();
+
+    let report = fixture.run_json(0);
+    assert_eq!(report["status"], "success");
+    assert_eq!(report["repos"][0]["status"], "updated");
+    assert_eq!(fixture.bundles("me/one").len(), 1);
+
+    let report = fixture.run_json(0);
+    assert_eq!(report["repos"][0]["status"], "unchanged");
+    assert_eq!(fixture.bundles("me/one").len(), 1);
+
+    fixture.commit("me/one", "main", "second");
+    fixture.run_json(0);
+    let tip = fixture.commit("me/one", "main", "third");
+    let report = fixture.run_json(0);
+    assert_eq!(report["repos"][0]["rotated"], 1);
+
+    let mirror = fixture.mirror("local", "me/one");
+    assert_eq!(fixture.git(&mirror, &["rev-parse", "main"]), tip);
+    let bundles = fixture.bundles("me/one");
+    assert_eq!(bundles.len(), 2);
+
+    // The newest bundle restores on its own.
+    let bundle = bundles[1].to_str().unwrap();
+    fixture.git(
+        fixture.dir.path(),
+        &["clone", "--quiet", bundle, "restored"],
+    );
+    let restored = fixture.path("restored");
+    assert_eq!(fixture.git(&restored, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(
+        fs::read_to_string(restored.join("file.txt")).unwrap(),
+        "third"
+    );
+    let scratch = fixture.destination().join(".ferribak").join("tmp");
+    assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
+}
+
+#[test]
+fn mirror_follows_deleted_branches_and_default_branch() {
+    let fixture = Fixture::new();
+    fixture.create_remote("me/one");
+    fixture.commit("me/one", "main", "first");
+    fixture.commit("me/one", "topic", "topic");
+    fixture.configure_local(&["me/one"], "mode = \"mirror\"");
+    fixture.init();
+    fixture.run_json(0);
+
+    let remote = fixture.remote("me/one");
+    fixture.git(&remote, &["branch", "-D", "topic"]);
+    fixture.git(&remote, &["branch", "topic/nested", "main"]);
+    fixture.git(
+        &remote,
+        &["symbolic-ref", "HEAD", "refs/heads/topic/nested"],
+    );
+    fixture.run_json(0);
+
+    let mirror = fixture.mirror("local", "me/one");
+    assert_eq!(
+        fixture.git(&mirror, &["for-each-ref", "--format=%(refname)"]),
+        "refs/heads/main\nrefs/heads/topic/nested"
+    );
+    assert_eq!(
+        fixture.git(&mirror, &["symbolic-ref", "HEAD"]),
+        "refs/heads/topic/nested"
+    );
+    assert!(fixture.bundles("me/one").is_empty());
+}
+
+#[test]
+fn bundle_mode_keeps_no_mirror() {
+    let fixture = Fixture::new();
+    fixture.create_remote("me/one");
+    fixture.commit("me/one", "main", "first");
+    fixture.configure_local(&["me/one"], "mode = \"bundle\"");
+    fixture.init();
+    assert_eq!(fixture.run_json(0)["repos"][0]["status"], "updated");
+    assert_eq!(fixture.run_json(0)["repos"][0]["status"], "unchanged");
+    assert_eq!(fixture.bundles("me/one").len(), 1);
+    assert!(!fixture.destination().join("mirrors").exists());
+}
+
+#[test]
+fn one_failure_does_not_stop_the_others() {
+    let fixture = Fixture::new();
+    fixture.create_remote("me/good");
+    fixture.commit("me/good", "main", "first");
+    fixture.create_remote("me/empty");
+    fixture.configure_local(&["me/absent", "me/empty", "me/good"], "");
+    fixture.init();
+
+    let report = fixture.run_json(1);
+    assert_eq!(report["status"], "partial_failure");
+    assert_eq!(report["repos"][0]["status"], "failed");
+    assert_eq!(report["repos"][1]["status"], "empty");
+    assert_eq!(report["repos"][2]["status"], "updated");
+
+    let output = fixture.run(&["run", "--repo", "ME/good"]);
+    assert_code(&output, 0);
+    assert_eq!(String::from_utf8_lossy(&output.stdout).lines().count(), 1);
+    assert_code(&fixture.run(&["run", "--repo", "me/other"]), 2);
+}
+
+#[test]
+fn keeps_the_backup_when_the_remote_is_emptied() {
+    for mode in ["both", "bundle"] {
+        let fixture = Fixture::new();
+        fixture.create_remote("me/one");
+        fixture.commit("me/one", "main", "first");
+        fixture.configure_local(&["me/one"], &format!("mode = \"{mode}\""));
+        fixture.init();
+        fixture.run_json(0);
+
+        fixture.git(
+            &fixture.remote("me/one"),
+            &["update-ref", "-d", "refs/heads/main"],
+        );
+        fixture.run_json(1);
+        assert_eq!(fixture.bundles("me/one").len(), 1);
+        if mode == "both" {
+            let mirror = fixture.mirror("local", "me/one");
+            fixture.git(&mirror, &["rev-parse", "--verify", "main"]);
+        }
+    }
+}
+
+#[test]
+fn verify_detects_damaged_and_missing_bundles() {
+    let fixture = Fixture::new();
+    fixture.create_remote("me/one");
+    fixture.commit("me/one", "main", "first");
+    fixture.configure_local(&["me/one"], "");
+    fixture.init();
+    fixture.run_json(0);
+    assert_code(&fixture.run(&["verify"]), 0);
+
+    let bundle = &fixture.bundles("me/one")[0];
+    let mut bytes = fs::read(bundle).unwrap();
+    let position = bytes.len() - 30;
+    bytes[position] ^= 0xff;
+    fs::write(bundle, bytes).unwrap();
+    let check = || {
+        let output = fixture.run(&["verify", "--json"]);
+        assert_code(&output, 1);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["items"][0]["ok"], true);
+        assert_eq!(report["items"][1]["ok"], false);
+    };
+    check();
+
+    fs::remove_file(bundle).unwrap();
+    check();
+    // The next run replaces the missing snapshot.
+    assert_eq!(fixture.run_json(0)["repos"][0]["status"], "updated");
+    assert_eq!(fixture.bundles("me/one").len(), 1);
+}
+
+#[test]
+fn fatal_errors_use_exit_code_2() {
+    let fixture = Fixture::new();
+    fixture.create_remote("me/one");
+    fixture.commit("me/one", "main", "first");
+    assert_code(&fixture.run(&["run"]), 2);
+
+    fixture.configure_local(&["me/one"], "");
+    let output = fixture.run(&["run", "--json"]);
+    assert_code(&output, 2);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["status"], "fatal");
+    // An unmounted disk leaves an empty mount point, which must stay empty.
+    assert_eq!(fs::read_dir(fixture.destination()).unwrap().count(), 0);
+
+    fixture.init();
+    let lock = File::create(fixture.destination().join(".ferribak").join("lock")).unwrap();
+    lock.lock().unwrap();
+    let output = fixture.run(&["run"]);
+    assert_code(&output, 2);
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Another ferribak process"));
+    drop(lock);
+    assert_code(&fixture.run(&["run"]), 0);
+}
+
+#[test]
+fn misplaced_token_is_not_printed() {
+    let fixture = Fixture::new();
+    fixture.configure(&format!("token = \"{TOKEN}\""), "");
+    let output = fixture.run(&["run", "--json"]);
+    assert_code(&output, 2);
+    assert_no_token(&output);
+}
+
+#[test]
+fn authenticates_over_http_without_leaking_the_token() {
+    let fixture = Fixture::new();
+    for repo in ["me/one", "me/fork", "me/skip-this", "me/two"] {
+        fixture.create_remote(repo);
+        fixture.commit(repo, "main", repo);
+        // Lets a static file server act as a Git remote.
+        fixture.git(&fixture.remote(repo), &["update-server-info"]);
+    }
+    let server = Server::start(fixture.path("remotes"));
+    fixture.configure(
+        &format!(
+            "api_url = \"{0}/api\"\nweb_url = \"{0}\"\n\
+             [github.discovery]\nenabled = true\nexclude = [\"*/skip-*\"]",
+            server.url
+        ),
+        "",
+    );
+    fixture.init();
+
+    let output = fixture.run_with_token(&["list"], Some(TOKEN));
+    assert_code(&output, 0);
+    assert_eq!(output.stdout, b"me/one\nme/two\n");
+
+    let output = fixture.run_with_token(&["--debug", "run", "--json"], Some(TOKEN));
+    assert_code(&output, 0);
+    assert_no_token(&output);
+    let host = server.url.trim_start_matches("http://").replace(':', "_");
+    let mirror = fixture.mirror(&host, "me/two");
+    assert_eq!(
+        fixture.git(&mirror, &["log", "-1", "--format=%s", "main"]),
+        "me/two"
+    );
+    assert_tree_has_no_token(&fixture.destination());
+    assert!(!fixture.path("stored-credentials").exists());
+    assert!(server.saw(&format!("Basic {BASIC}")));
+
+    for command in ["list", "run"] {
+        let output = fixture.run_with_token(&[command], Some("wrong-token-987"));
+        assert_code(&output, 2);
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("wrong-token-987"));
+    }
+    assert_code(&fixture.run(&["list"]), 2);
+}
+
+/// Serves two pages of `/user/repos` and static files, all behind authentication.
+struct Server {
+    url: String,
+    credentials: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    fn start(root: PathBuf) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let credentials = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&credentials);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                // Clients may disconnect early; the test's assertions decide the outcome.
+                let _ = serve(stream.unwrap(), &root, &log);
+            }
+        });
+        Self { url, credentials }
+    }
+
+    fn saw(&self, credential: &str) -> bool {
+        self.credentials
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == credential)
+    }
+}
+
+fn serve(mut stream: TcpStream, root: &Path, log: &Mutex<Vec<String>>) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut request = String::new();
+    reader.read_line(&mut request)?;
+    let mut authorization = String::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("authorization")
+        {
+            authorization = value.trim().to_owned();
+        }
+    }
+    log.lock().unwrap().push(authorization.clone());
+    let target = request.split_whitespace().nth(1).unwrap_or("/");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let repo = |name: &str, fork: bool| {
+        format!("{{\"full_name\":\"me/{name}\",\"fork\":{fork},\"archived\":false}}")
+    };
+
+    let (status, headers, body) = if path.starts_with("/api/") {
+        if authorization != format!("Bearer {TOKEN}") {
+            ("401 Unauthorized", "", Vec::new())
+        } else if query.ends_with("&page=2") {
+            let body = format!("[{},{}]", repo("two", false), repo("skip-this", false));
+            ("200 OK", "", body.into_bytes())
+        } else {
+            let body = format!("[{},{}]", repo("one", false), repo("fork", true));
+            let next = "Link: <http://elsewhere.invalid/>; rel=\"next\"\r\n";
+            ("200 OK", next, body.into_bytes())
+        }
+    } else if authorization != format!("Basic {BASIC}") {
+        let challenge = "WWW-Authenticate: Basic realm=\"git\"\r\n";
+        ("401 Unauthorized", challenge, Vec::new())
+    } else {
+        match fs::read(root.join(path.trim_start_matches('/'))) {
+            Ok(body) => ("200 OK", "", body),
+            Err(_) => ("404 Not Found", "", Vec::new()),
+        }
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(&body)
+}
