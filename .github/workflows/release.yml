@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: ferribak-windows
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            artifact: ferribak-linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the tag matches Cargo.toml
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"\r\{0,1\}$/\1/p' Cargo.toml)"
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      # aws-lc-sys compiles C code, which needs a musl C compiler.
+      - name: Install musl tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - name: Build release binaries
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package release (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          $archive = "ferribak-$version-windows-x86_64.zip"
+          Compress-Archive -Path "target\${{ matrix.target }}\release\ferribak.exe", LICENSE-MIT, LICENSE-APACHE -DestinationPath $archive
+          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+          Set-Content -Path "$archive.sha256" -Value $hash -Encoding ascii -NoNewline
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Move-Item -Path $archive, "$archive.sha256" -Destination dist\
+
+      - name: Package release (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          archive="ferribak-${version}-linux-x86_64.tar.gz"
+          mkdir -p dist
+          tar -czf "dist/${archive}" -C "target/${{ matrix.target }}/release" ferribak -C "$PWD" LICENSE-MIT LICENSE-APACHE
+          sha256sum "dist/${archive}" | awk '{print $1}' | tr -d '\n' > "dist/${archive}.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+      - name: Update flake.nix binary version and hash
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          version="${VERSION#v}"
+          archive="dist/ferribak-${version}-linux-x86_64.tar.gz"
+          sri_hash="sha256-$(openssl dgst -sha256 -binary "$archive" | openssl base64 -A)"
+          VERSION="$version" SRI_HASH="$sri_hash" python3 - <<'PY'
+          import os, pathlib, re
+
+          version = os.environ["VERSION"]
+          sri_hash = os.environ["SRI_HASH"]
+          path = pathlib.Path("flake.nix")
+          text = path.read_text()
+
+          text, n_ver = re.subn(
+              r'(releaseVersion\s*=\s*")[^"]+(";)',
+              lambda m: f"{m.group(1)}{version}{m.group(2)}",
+              text,
+              count=1,
+          )
+          text, n_hash = re.subn(
+              r'(x86_64-linux\s*=\s*\{(?:[^{}]|\$\{[^}]*\})*?\bhash\s*=\s*")[^"]*(";)',
+              lambda m: f"{m.group(1)}{sri_hash}{m.group(2)}",
+              text,
+              count=1,
+              flags=re.S,
+          )
+          if n_ver != 1 or n_hash != 1:
+              raise SystemExit(f"Expected 1 version and 1 hash update, got {n_ver} and {n_hash}")
+          path.write_text(text)
+          PY
+          if ! git diff --quiet flake.nix; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add flake.nix
+            git commit -m "chore(nix): update binary to ${version}"
+            git push origin main
+          fi

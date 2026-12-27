@@ -4,9 +4,89 @@
 
 It backs up Git data only: not issues, pull request discussions, releases, wikis or Git LFS objects.
 
-## Usage
+## Install
 
-Requires `git` in `PATH`. Building from source needs Rust 1.89 or later and a C compiler (on Raspberry Pi OS: `sudo apt install build-essential`).
+`ferribak` runs `git`. The Nix package brings its own; every other method needs `git` in `PATH`.
+
+### Linux, WSL2 and Raspberry Pi 5 (Nix flakes)
+
+```sh
+nix profile add github:algono/ferribak
+nix profile upgrade ferribak              # update later
+```
+
+`x86_64-linux` installs the static release binary, once a release has been published. Other systems, including the Raspberry Pi 5 (`aarch64-linux`), build from source, as does `github:algono/ferribak#source`.
+
+### Windows (Scoop)
+
+Available once `ferribak.json` has been added to the [`algono` bucket](https://github.com/algono/scoop-algono):
+
+```powershell
+scoop install git                         # if you do not have Git already
+scoop bucket add algono https://github.com/algono/scoop-algono
+scoop install algono/ferribak
+```
+
+### Release archives
+
+[GitHub Releases](https://github.com/algono/ferribak/releases) has `x86_64` archives for Windows and Linux (static). Put the `ferribak` executable in a directory in your `PATH`.
+
+### From source (Cargo)
+
+Needs Rust 1.89 or later and a C compiler (on Raspberry Pi OS: `sudo apt install build-essential`).
+
+```sh
+cargo install --locked --git https://github.com/algono/ferribak
+cargo install --locked --path .           # or from a local clone
+```
+
+## Quickstart
+
+These commands are for Linux, with the backup disk mounted at `/mnt/backup`.
+
+1. Create the configuration directory, and the directory that will hold the backups:
+
+   ```sh
+   dir="$(dirname "$(ferribak config)")"   # usually ~/.config/ferribak
+   mkdir -p "$dir"
+   sudo mkdir -p /mnt/backup/github
+   sudo chown "$USER" /mnt/backup/github
+   ```
+
+2. Create a [fine-grained token](https://github.com/settings/personal-access-tokens/new) with read-only **Contents** and **Metadata** access to the repositories to back up, and save it in a file only you can read:
+
+   ```sh
+   touch "$dir/token"
+   chmod 600 "$dir/token"
+   nano "$dir/token"                       # paste the token
+   ```
+
+3. Create `config.toml` at the path printed by `ferribak config`. Use absolute paths (`~` is not expanded):
+
+   ```toml
+   [github]
+   repos = ["me/project"]                  # example: replace with your OWNER/NAME
+   token_file = "/home/me/.config/ferribak/token"
+
+   [destination]
+   path = "/mnt/backup/github"
+   ```
+
+   Repositories in `repos` are always selected, whatever the discovery filters say. To select repositories automatically, set `enabled = true` under `[github.discovery]` (see [Configuration](#configuration)); `repos = []` is then fine.
+
+4. Check the selection, then back up:
+
+   ```sh
+   ferribak list                           # selected repositories; writes nothing
+   ferribak init                           # once, with the disk mounted
+   ferribak run --repo me/project          # try a single repository
+   ferribak run                            # back up everything selected
+   ferribak verify
+   ```
+
+   `--repo` only narrows the selection: it cannot add a repository that `list` does not show.
+
+## Usage
 
 ```sh
 ferribak config           # print the configuration path
@@ -66,6 +146,8 @@ To restore every ref to a new empty repository, run `git push --mirror <url>` fr
 
 ## Nightly runs on a Raspberry Pi
 
+Complete the [Quickstart](#quickstart) first, then create both unit files by hand (for example with `sudo nano`). Replace `me` with your user, and the `ExecStart` path with the output of `command -v ferribak`.
+
 `/etc/systemd/system/ferribak.service`:
 
 ```ini
@@ -77,7 +159,7 @@ After=network-online.target
 [Service]
 Type=oneshot
 User=me
-ExecStart=/usr/local/bin/ferribak run
+ExecStart=/home/me/.nix-profile/bin/ferribak run
 ```
 
 `/etc/systemd/system/ferribak.timer`:
@@ -94,7 +176,20 @@ Persistent=true
 WantedBy=timers.target
 ```
 
-Enable it with `sudo systemctl enable --now ferribak.timer`.
+The Nix package already finds its own `git`. If you installed `ferribak` another way and `git` comes from Nix rather than `/usr/bin/git`, add `Environment="PATH=/home/me/.nix-profile/bin:/usr/bin:/bin"` under `[Service]`.
+
+Enable the timer:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now ferribak.timer
+```
+
+Test the service now, without waiting for the timer:
+
+```sh
+sudo systemctl start ferribak.service; journalctl -u ferribak.service -n 50 --no-pager
+```
 
 `run` contacts GitHub before touching the disk if discovery or a token is configured, so an API failure does not spin it up. Temporary files stay on the destination disk. Besides the backups already stored, leave free space for about three times the size of the largest repository with `mode = "bundle"` (temporary clone, new bundle and verification copy), or twice with `both` (new bundle and verification copy, plus the mirror itself on the first run). `ferribak verify` needs about one. `init` places a marker on the disk, so an unmounted disk causes an error instead of filling the SD card.
 
@@ -104,9 +199,20 @@ See [docs/DESIGN.md](docs/DESIGN.md).
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+### Releasing
+
+1. Bump `version` in `Cargo.toml`, sync `Cargo.lock` with `cargo check`, commit both and push to `main`.
+2. Push a matching tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
+
+The release workflow publishes the Windows ZIP and the static Linux tarball with their `.sha256` files, then commits the new version and Linux hash of `flake.nix` to `main` (pull afterwards).
+
+### Updating the Scoop bucket
+
+Once the release workflow has finished, copy `ferribak.json` to `bucket/ferribak.json` in [scoop-algono](https://github.com/algono/scoop-algono) (first time only) and run its Excavate workflow, which fills in `version`, `url` and `hash`.
 
 ## License
 
