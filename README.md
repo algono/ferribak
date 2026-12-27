@@ -105,7 +105,9 @@ To troubleshoot, add `--debug`: it prints the paths, backup mode and token sourc
 | :--- | :--- |
 | `0` | Success |
 | `1` | Some repositories or stored items failed |
-| `2` | Fatal, configuration, authentication or lock error |
+| `2` | Fatal, configuration, authentication or lock error, or interrupted |
+
+On Linux, `SIGINT` (Ctrl-C), `SIGTERM`, `SIGHUP` and `SIGQUIT` stop `run` and `verify` cleanly: no further repository is started, Git is stopped, and the exit code is `2`. With `--json`, the report has `"status": "interrupted"`; for a `run` cut short while backing up, `repos` lists only the repositories it finished. Snapshots already stored are kept. Ctrl-C on Windows is not handled.
 
 ## Configuration
 
@@ -147,6 +149,8 @@ git clone /mnt/backup/github/bundles/github.com/me/project/20261227T020000000Z.b
 To restore every ref to a new empty repository, run `git push --mirror <url>` from the mirror. GitHub rejects the read-only `refs/pull/*`; the other refs are still pushed.
 
 ## Nightly runs on a Raspberry Pi
+
+For a Pi that is only switched on now and then (for example with RetroPie), follow [docs/RASPBERRY_PI.md](docs/RASPBERRY_PI.md) instead.
 
 Complete the [Quickstart](#quickstart) first, then create both unit files by hand (for example with `sudo nano`). Replace `me` with your user, and the `ExecStart` path with the output of `command -v ferribak`.
 

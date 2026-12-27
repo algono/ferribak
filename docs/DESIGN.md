@@ -12,6 +12,7 @@
 | `git` | Runs the system `git`; askpass helper |
 | `snapshot` | Bundle creation, verification, rotation |
 | `engine` | Per-repository workflow |
+| `shutdown` | Signal flag and interruptible waiting |
 
 ## Trait boundaries
 
@@ -34,6 +35,12 @@ Remote destinations will also need a local scratch directory setting, and lockin
 ```
 
 The manifest (`.json`) is published after its bundle passes verification. Rotation only counts snapshots with a manifest, and runs only when the latest snapshot is current: after storing a new one, and on later unchanged runs, which finishes a rotation that failed. A lower `keep_last` therefore applies on the next run.
+
+`tmp/` is emptied whenever the lock is taken, which removes whatever an interrupted `run` or `verify` left there.
+
+## Interruption
+
+On Unix, a signal handler only stores the signal number. `run` and `verify` poll it between steps, so staged objects are dropped and the lock is released by returning normally. Every Git command leads its own session; a watcher thread sends its process group `SIGTERM` (so Git removes its lock files), then `SIGKILL` after 5 seconds. This also stops helpers such as `git-remote-https`, which would otherwise keep the pipes open. The session has no terminal, so nothing Git starts can prompt on it. Discovery runs on a thread that is abandoned on interruption; it never touches the destination. Windows has no handler.
 
 ## Credentials
 

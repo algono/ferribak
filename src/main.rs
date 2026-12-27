@@ -5,6 +5,7 @@ mod engine;
 mod git;
 mod log;
 mod provider;
+mod shutdown;
 mod snapshot;
 
 use anyhow::{Result, bail};
@@ -18,6 +19,7 @@ use serde_json::{Value, json};
 use std::{
     io::{self, Write},
     process::ExitCode,
+    sync::Arc,
     time::Duration,
 };
 
@@ -43,10 +45,16 @@ fn main() -> ExitCode {
         log::enable_debug();
     }
     let code = run(&cli).unwrap_or_else(|error| {
+        let error_is_interruption = error.is::<shutdown::Interrupted>();
         let error = log::redact(&format!("{error:#}"));
         log::info(format_args!("Error: {error}"));
         if cli.command.json() {
-            let report = json!({ "status": "fatal", "exit_code": FATAL, "error": error });
+            let status = if error_is_interruption {
+                "interrupted"
+            } else {
+                "fatal"
+            };
+            let report = json!({ "status": status, "exit_code": FATAL, "error": error });
             // The exit code already reports the failure if stdout is closed.
             let _ = print(&format!("{report:#}"));
         }
@@ -66,7 +74,7 @@ fn run(cli: &Cli) -> Result<u8> {
         return Ok(SUCCESS);
     }
     log::debug(format_args!("configuration: {}", path.display()));
-    let config = config::load(&path)?;
+    let config = Arc::new(config::load(&path)?);
     log::debug(format_args!(
         "destination: {} (wait_secs = {}), backup mode: {:?}",
         config.destination.path.display(),
@@ -99,10 +107,16 @@ fn run(cli: &Cli) -> Result<u8> {
             Ok(SUCCESS)
         }
         Commands::Run(args) => {
+            shutdown::install();
             git::check_available()?;
-            let provider = GitHub::new(&config.github, config::load_token(&config.github)?);
+            let token = config::load_token(&config.github)?;
+            let provider = GitHub::new(&config.github, token.clone());
             // Network first: a failure here does not wake the disk.
-            let repos = restrict(provider.discover()?, &args.repos)?;
+            let shared = Arc::clone(&config);
+            let discovered = shutdown::unless_interrupted(move || {
+                GitHub::new(&shared.github, token).discover()
+            })?;
+            let repos = restrict(discovered, &args.repos)?;
             let (destination, _lock) = open_destination(&config)?;
             let reports = Engine {
                 provider: &provider,
@@ -111,12 +125,18 @@ fn run(cli: &Cli) -> Result<u8> {
                 scratch: &destination.scratch_dir(),
             }
             .run(&repos);
+            if let Some(reason) = shutdown::interrupted()
+                && reports.len() < repos.len()
+            {
+                return report_interrupted(args.output.json, &reason, &reports, repos.len());
+            }
             let failed = count(&reports, Status::Failed);
             finish(args.output.json, failed, "repos", json!(reports), || {
                 run_summary(&reports)
             })
         }
         Commands::Verify(output) => {
+            shutdown::install();
             git::check_available()?;
             let (destination, _lock) = open_destination(&config)?;
             let reports = engine::verify(&destination, &destination.scratch_dir())?;
@@ -176,6 +196,29 @@ fn run_summary(reports: &[RepoReport]) -> String {
         text.push_str(&format!("\nfailed: {}", report.repo));
     }
     text
+}
+
+/// A run that did not reach every repository; `reports` holds the ones it finished.
+fn report_interrupted(
+    as_json: bool,
+    reason: &shutdown::Interrupted,
+    reports: &[RepoReport],
+    total: usize,
+) -> Result<u8> {
+    let error = format!(
+        "{reason}: {} of {total} repositories not backed up",
+        total - reports.len()
+    );
+    log::info(format_args!("Error: {error}"));
+    print(&if as_json {
+        let report = json!({
+            "status": "interrupted", "exit_code": FATAL, "error": error, "repos": reports
+        });
+        format!("{report:#}")
+    } else {
+        format!("{}\n{error}", run_summary(reports))
+    })?;
+    Ok(FATAL)
 }
 
 fn verify_summary(reports: &[CheckReport], failed: usize) -> String {

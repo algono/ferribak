@@ -1,5 +1,5 @@
 use super::{Capabilities, Destination, Key, Object, StagedObject};
-use crate::log;
+use crate::{log, shutdown};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::{self, File, TryLockError},
@@ -63,6 +63,7 @@ impl LocalDestination {
         let started = Instant::now();
         let mut announced = false;
         let layout = loop {
+            shutdown::check()?;
             match fs::read_to_string(&marker) {
                 Ok(layout) => break layout,
                 Err(error) if started.elapsed() >= wait => {

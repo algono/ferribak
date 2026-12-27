@@ -4,6 +4,7 @@ use crate::{
     config::{TOKEN_VARIABLES, origin},
     log::{self, Secret},
     provider::Remote,
+    shutdown,
 };
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
@@ -16,6 +17,16 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
     thread::{self, JoinHandle},
 };
+#[cfg(unix)]
+use std::{
+    sync::mpsc::{self, RecvTimeoutError},
+    time::Duration,
+};
+
+/// How long an interrupted Git has to remove its lock and temporary files before it is
+/// killed.
+#[cfg(unix)]
+const STOP_GRACE: Duration = Duration::from_secs(5);
 
 const ASKPASS_ORIGIN: &str = "FERRIBAK_ASKPASS_ORIGIN";
 const ASKPASS_USERNAME: &str = "FERRIBAK_ASKPASS_USERNAME";
@@ -112,6 +123,8 @@ pub fn local_refs(repo: &Path) -> Result<RefState> {
     state.head = output(command(Some(repo)).args(["symbolic-ref", "--quiet", "HEAD"]))
         .ok()
         .map(|head| head.trim().to_owned());
+    // An interrupted command must not pass for a detached HEAD.
+    shutdown::check()?;
     Ok(state.normalized())
 }
 
@@ -172,7 +185,7 @@ pub fn create_bundle<T>(
     command
         .args(["bundle", "create", "--quiet", "-", "--all"])
         .stdout(Stdio::piped());
-    let mut process = Process::spawn(command)?;
+    let mut process = Process::spawn(&mut command)?;
     let mut stdout = process.child.stdout.take().context("Missing stdout")?;
     let result = consume(&mut stdout);
     // Closing the pipe stops Git if the consumer gave up early.
@@ -219,7 +232,7 @@ fn feed(repo: &Path, args: &[&str], input: &mut dyn Read) -> Result<()> {
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null());
-    let mut process = Process::spawn(command)?;
+    let mut process = Process::spawn(&mut command)?;
     let mut stdin = process.child.stdin.take().context("Missing stdin")?;
     let copied = std::io::copy(input, &mut stdin).and_then(|_| stdin.flush());
     drop(stdin);
@@ -313,25 +326,41 @@ fn answer_prompt(prompt: &str, allowed: &str, username: &str, token: &Secret) ->
 }
 
 fn output(command: &mut Command) -> Result<String> {
-    log_command(command);
-    let output = command.output().context("Could not run git")?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    check(command, output.status, &stderr)?;
-    String::from_utf8(output.stdout).context("Git returned text that is not UTF-8")
+    command.stdout(Stdio::piped());
+    let mut process = Process::spawn(command)?;
+    let mut pipe = process.child.stdout.take().context("Missing stdout")?;
+    let mut stdout = Vec::new();
+    let read = pipe.read_to_end(&mut stdout);
+    drop(pipe);
+    process.wait()?;
+    read.context("Could not read from git")?;
+    String::from_utf8(stdout).context("Git returned text that is not UTF-8")
 }
 
 /// A running command whose stderr is drained in the background to avoid deadlocks.
+///
+/// On Unix it leads its own session, and a shutdown request stops that whole process
+/// group, including helpers such as `git-remote-https`. That unblocks whoever is reading
+/// from or writing to it.
 struct Process {
-    command: Command,
+    subcommand: String,
     child: Child,
     stderr: JoinHandle<String>,
+    #[cfg(unix)]
+    watcher: Watcher,
 }
 
 impl Process {
-    fn spawn(mut command: Command) -> Result<Self> {
-        log_command(&command);
+    /// Fails without starting anything once a shutdown has been requested.
+    fn spawn(command: &mut Command) -> Result<Self> {
+        shutdown::check()?;
+        log_command(command);
         command.stderr(Stdio::piped());
+        #[cfg(unix)]
+        new_session(command);
         let mut child = command.spawn().context("Could not run git")?;
+        #[cfg(unix)]
+        let watcher = Watcher::start(child.id() as libc::pid_t);
         let mut pipe = child.stderr.take().context("Missing stderr")?;
         let stderr = thread::spawn(move || {
             let mut bytes = Vec::new();
@@ -340,20 +369,86 @@ impl Process {
             String::from_utf8_lossy(&bytes).into_owned()
         });
         Ok(Self {
-            command,
+            subcommand: subcommand(command),
             child,
             stderr,
+            #[cfg(unix)]
+            watcher,
         })
     }
 
     fn wait(mut self) -> Result<()> {
-        let status = self.child.wait().context("Could not wait for git")?;
+        // Ends once every process holding the pipe has exited.
         let stderr = self.stderr.join().unwrap_or_default();
-        check(&self.command, status, &stderr)
+        // Stopped before reaping: until then the group's id cannot be reused.
+        #[cfg(unix)]
+        drop(self.watcher);
+        let status = self.child.wait().context("Could not wait for git")?;
+        shutdown::check()?;
+        check(&self.subcommand, status, &stderr)
     }
 }
 
-fn check(command: &Command, status: ExitStatus, stderr: &str) -> Result<()> {
+/// Detaches the command from our process group and terminal: its group can be signalled
+/// as a whole, and nothing it runs (such as `ssh`) can stop to prompt on the terminal.
+#[cfg(unix)]
+fn new_session(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `setsid` is async-signal-safe, as required between fork and exec.
+    unsafe {
+        command.pre_exec(|| match libc::setsid() {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+}
+
+/// Stops a process group when a shutdown is requested, until dropped.
+#[cfg(unix)]
+struct Watcher {
+    done: Option<mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl Watcher {
+    fn start(group: libc::pid_t) -> Self {
+        let (done, finished) = mpsc::channel();
+        let signal = move |signal| {
+            // SAFETY: plain system call. It only fails if the group is already gone.
+            unsafe { libc::kill(-group, signal) };
+        };
+        let thread = thread::spawn(move || {
+            while finished.recv_timeout(shutdown::POLL) == Err(RecvTimeoutError::Timeout) {
+                if shutdown::requested() {
+                    signal(libc::SIGTERM);
+                    if finished.recv_timeout(STOP_GRACE) == Err(RecvTimeoutError::Timeout) {
+                        signal(libc::SIGKILL);
+                    }
+                    return;
+                }
+            }
+        });
+        Self {
+            done: Some(done),
+            thread: Some(thread),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        // Disconnecting wakes the thread at once.
+        self.done = None;
+        if let Some(thread) = self.thread.take() {
+            // It cannot panic.
+            let _ = thread.join();
+        }
+    }
+}
+
+fn check(subcommand: &str, status: ExitStatus, stderr: &str) -> Result<()> {
     let stderr = stderr.trim();
     if status.success() {
         if !stderr.is_empty() {
@@ -362,10 +457,10 @@ fn check(command: &Command, status: ExitStatus, stderr: &str) -> Result<()> {
         return Ok(());
     }
     // Also names the signal, e.g. when the kernel kills Git for lack of memory.
-    log::debug(format_args!("git {}: {status}", subcommand(command)));
+    log::debug(format_args!("git {subcommand}: {status}"));
     let lines = stderr.lines().collect::<Vec<_>>();
     let tail = lines[lines.len().saturating_sub(10)..].join("\n");
-    bail!("git {} failed: {tail}", subcommand(command))
+    bail!("git {subcommand} failed: {tail}")
 }
 
 /// The first argument after the global options.

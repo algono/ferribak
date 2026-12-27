@@ -9,6 +9,7 @@
 use crate::{
     destination::{Destination, Key, local::remove_dir},
     git::{self, RefState},
+    shutdown,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -184,6 +185,7 @@ pub fn verify_all(
         .map(|object| object.key)
         .collect::<BTreeSet<_>>();
     for key in &keys {
+        shutdown::check()?;
         if key.as_str().ends_with(".bundle") {
             let manifest = sibling(key, "json")?;
             let result = if keys.contains(&manifest) {
@@ -194,6 +196,8 @@ pub fn verify_all(
                     "No manifest: left by an interrupted run and safe to delete"
                 ))
             };
+            // An interrupted check says nothing about the bundle.
+            shutdown::check()?;
             report(key, result);
         } else if key.as_str().ends_with(".json") {
             let bundle = sibling(key, "bundle")?;

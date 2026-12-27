@@ -2,6 +2,7 @@
 
 use std::{
     fmt,
+    io::{self, Write},
     sync::{
         Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -47,7 +48,8 @@ pub fn enable_debug() {
 }
 
 pub fn info(message: impl fmt::Display) {
-    eprintln!("{}", redact(&message.to_string()));
+    // Not eprintln!, which panics once a closed terminal makes stderr unwritable.
+    let _ = writeln!(io::stderr(), "{}", redact(&message.to_string()));
 }
 
 pub fn warn(message: impl fmt::Display) {

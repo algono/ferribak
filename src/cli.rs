@@ -5,7 +5,7 @@ use std::path::PathBuf;
 #[command(
     version,
     about,
-    after_help = "Exit codes: 0 success, 1 some repositories failed, 2 fatal/config/auth/lock error.\n\
+    after_help = "Exit codes: 0 success, 1 some repositories failed, 2 fatal/config/auth/lock error or interrupted.\n\
                   Tokens are read from FERRIBAK_GITHUB_TOKEN, GH_TOKEN, GITHUB_TOKEN or github.token_file."
 )]
 pub struct Cli {

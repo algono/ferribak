@@ -660,3 +660,274 @@ fn serve(mut stream: TcpStream, root: &Path, log: &Mutex<Vec<String>>) -> std::i
     )?;
     stream.write_all(&body)
 }
+
+/// `lock` empties the scratch directory, which only ferribak writes to. Nothing else goes.
+#[test]
+fn run_clears_stale_staging_files_and_keeps_orphaned_bundles() {
+    let fixture = Fixture::new();
+    fixture.create_remote("me/one");
+    fixture.commit("me/one", "main", "first");
+    fixture.configure_local(&["me/one"], "");
+    fixture.init();
+    fixture.run_json(0);
+
+    let metadata = fixture.destination().join(".ferribak");
+    // A new process numbers from 0, so it would never overwrite a high number.
+    let stale = metadata.join("tmp").join("staged-41.partial");
+    fs::write(&stale, "partial").unwrap();
+    let orphan = fixture.bundles("me/one")[0].with_file_name("0.bundle");
+    let kept = [
+        orphan,
+        metadata.join("staged-1.partial"),
+        fixture.destination().join("staged-2.partial"),
+        fixture.mirror("local", "me/one").join("stale.lock"),
+    ];
+    for path in &kept {
+        fs::write(path, "keep").unwrap();
+    }
+
+    // Without the lock, nothing is touched.
+    let lock = File::create(metadata.join("lock")).unwrap();
+    lock.lock().unwrap();
+    assert_code(&fixture.run(&["run"]), 2);
+    assert!(stale.exists());
+    drop(lock);
+
+    fixture.run_json(0);
+    assert!(!stale.exists());
+    // The orphan is reported, never deleted.
+    assert_code(&fixture.run(&["verify"]), 1);
+    for path in &kept {
+        assert!(path.exists(), "{}", path.display());
+    }
+}
+
+#[cfg(unix)]
+mod signals {
+    use super::*;
+    use std::{
+        io::Read,
+        process::{Child, Stdio},
+        sync::mpsc::{self, Receiver},
+        time::{Duration, Instant},
+    };
+
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    /// Serves static files from `root`, but never answers a request whose path contains
+    /// `stall`; that connection is handed to the test instead.
+    fn stalling_server(root: PathBuf, stall: &'static str) -> (String, Receiver<TcpStream>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (sender, stalled) = mpsc::channel();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let target = request.split_whitespace().nth(1).unwrap_or("/");
+                let path = target.split('?').next().unwrap();
+                if path.contains(stall) {
+                    let _ = sender.send(stream);
+                    continue;
+                }
+                let (status, body) = match fs::read(root.join(path.trim_start_matches('/'))) {
+                    Ok(body) => ("200 OK", body),
+                    Err(_) => ("404 Not Found", Vec::new()),
+                };
+                // Git may disconnect early.
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .and_then(|()| stream.write_all(&body));
+            }
+        });
+        (url, stalled)
+    }
+
+    fn spawn(fixture: &Fixture, args: &[&str], token: Option<&str>) -> Child {
+        fixture
+            .command(args, token)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Sends `signal` and expects a prompt exit.
+    fn stop(mut child: Child, signal: libc::c_int) -> Output {
+        // SAFETY: plain system call on our own, not yet reaped, child.
+        assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, signal) }, 0);
+        let started = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if started.elapsed() > PATIENCE {
+                child.kill().unwrap();
+                panic!("the signal did not stop ferribak");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    /// Returns once the client has gone, which shows that no Git helper was orphaned.
+    fn assert_disconnected(mut connection: TcpStream) {
+        connection.set_read_timeout(Some(PATIENCE)).unwrap();
+        let mut rest = Vec::new();
+        if let Err(error) = connection.read_to_end(&mut rest) {
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_signal_during_a_clone_stops_the_run_and_keeps_earlier_backups() {
+        for (signal, name) in [
+            (libc::SIGTERM, "SIGTERM"),
+            (libc::SIGINT, "SIGINT"),
+            (libc::SIGHUP, "SIGHUP"),
+            (libc::SIGQUIT, "SIGQUIT"),
+        ] {
+            let fixture = Fixture::new();
+            for repo in ["me/one", "me/three", "me/two"] {
+                fixture.create_remote(repo);
+                fixture.commit(repo, "main", repo);
+                fixture.git(&fixture.remote(repo), &["update-server-info"]);
+            }
+            let (url, stalled) = stalling_server(fixture.path("remotes"), "three.git/objects/");
+            fixture.configure(
+                &format!("web_url = \"{url}\"\nrepos = [\"me/one\", \"me/three\", \"me/two\"]"),
+                "",
+            );
+            fixture.init();
+
+            // Repositories run in name order: one, three, two.
+            let child = spawn(&fixture, &["run", "--json"], None);
+            let connection = stalled.recv_timeout(PATIENCE).unwrap();
+            let output = stop(child, signal);
+            assert_code(&output, 2);
+            assert_disconnected(connection);
+
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["status"], "interrupted");
+            assert_eq!(report["exit_code"], 2);
+            assert_eq!(
+                report["error"],
+                format!("Interrupted by {name}: 2 of 3 repositories not backed up")
+            );
+            assert_eq!(report["repos"].as_array().unwrap().len(), 1);
+            assert_eq!(report["repos"][0]["repo"], "me/one");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!stderr.contains("me/two"), "{stderr}");
+
+            let host = url.trim_start_matches("http://").replace(':', "_");
+            assert!(!fixture.mirror(&host, "me/three").exists());
+            // The lock is free and the earlier backup is intact.
+            assert_code(&fixture.run(&["verify"]), 0);
+        }
+    }
+
+    #[test]
+    fn a_signal_stops_waiting_for_the_api_and_for_the_disk() {
+        let fixture = Fixture::new();
+        fs::write(fixture.path("token"), TOKEN).unwrap();
+        let (url, stalled) = stalling_server(fixture.path("remotes"), "/api/");
+        fixture.configure(
+            &format!("api_url = \"{url}/api\"\nrepos = [\"me/one\"]"),
+            "",
+        );
+        let child = spawn(&fixture, &["run", "--json"], Some(TOKEN));
+        let _connection = stalled.recv_timeout(PATIENCE).unwrap();
+        let output = stop(child, libc::SIGTERM);
+        assert_code(&output, 2);
+        assert_no_token(&output);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["status"], "interrupted");
+        assert_eq!(report["error"], "Interrupted by SIGTERM");
+
+        // Not initialized, so `verify` waits for it.
+        fixture.configure_local(&["me/one"], "");
+        let config = fs::read_to_string(fixture.path("config.toml")).unwrap();
+        fs::write(
+            fixture.path("config.toml"),
+            config.replace("wait_secs = 0", "wait_secs = 3600"),
+        )
+        .unwrap();
+        let mut child = spawn(&fixture, &["verify"], None);
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        stderr.read_line(&mut line).unwrap();
+        assert!(line.starts_with("Waiting for"), "{line}");
+        assert_code(&stop(child, libc::SIGTERM), 2);
+    }
+
+    /// A helper that ignores SIGTERM is killed, and the half-written bundle is discarded.
+    #[test]
+    fn a_stubborn_git_is_killed_while_bundling_and_leaves_no_snapshot() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new();
+        fixture.create_remote("me/one");
+        fixture.commit("me/one", "main", "first");
+        fixture.configure_local(&["me/one"], "");
+        fixture.init();
+        fixture.run_json(0);
+        let earlier = fixture.bundles("me/one");
+        fixture.commit("me/one", "main", "second");
+
+        let bin = fixture.path("bin");
+        fs::create_dir(&bin).unwrap();
+        let started = fixture.path("bundling");
+        let path = std::env::var("PATH").unwrap();
+        fs::write(
+            bin.join("git"),
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *\" bundle create \"*)\n  \
+                 trap '' TERM; echo partial; : > '{}'; sleep 600 ;;\nesac\n\
+                 PATH='{path}' exec git \"$@\"\n",
+                started.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+        // A test forking while the script was being written can leave it "text file busy".
+        let waiting = Instant::now();
+        while Command::new(bin.join("git"))
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            assert!(waiting.elapsed() < PATIENCE, "the fake git cannot be run");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let child = fixture
+            .command(&["run"], None)
+            .env("PATH", format!("{}:{path}", bin.display()))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let waiting = Instant::now();
+        while !started.exists() {
+            assert!(waiting.elapsed() < PATIENCE, "Git never started bundling");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let output = stop(child, libc::SIGTERM);
+        assert_code(&output, 2);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("Interrupted by SIGTERM: 1 of 1 repositories not backed up"),
+            "{stdout}"
+        );
+        assert_eq!(fixture.bundles("me/one"), earlier);
+        let scratch = fixture.destination().join(".ferribak").join("tmp");
+        assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
+        assert_code(&fixture.run(&["verify"]), 0);
+    }
+}

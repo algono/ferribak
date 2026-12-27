@@ -7,6 +7,7 @@ use crate::{
     git::{self, RefState},
     log,
     provider::{Provider, Remote, RepoId},
+    shutdown,
     snapshot::{self, Series},
 };
 use anyhow::{Context, Result, ensure};
@@ -73,23 +74,31 @@ pub struct CheckReport {
 
 impl Engine<'_> {
     /// Backs up one repository at a time: parallel transfers only make a disk seek.
+    ///
+    /// A shutdown request stops the run, so there are then fewer reports than `repos`.
     pub fn run(&self, repos: &[RepoId]) -> Vec<RepoReport> {
         let total = repos.len();
-        repos
-            .iter()
-            .enumerate()
-            .map(|(index, repo)| {
-                log::info(format_args!("[{}/{total}] {repo}", index + 1));
-                self.back_up(repo).unwrap_or_else(|error| {
+        let mut reports = Vec::with_capacity(total);
+        for (index, repo) in repos.iter().enumerate() {
+            if shutdown::requested() {
+                break;
+            }
+            log::info(format_args!("[{}/{total}] {repo}", index + 1));
+            match self.back_up(repo) {
+                Ok(report) => reports.push(report),
+                // It was cut short, which says nothing about the repository.
+                Err(_) if shutdown::requested() => break,
+                Err(error) => {
                     let error = log::redact(&format!("{error:#}"));
                     log::info(format_args!("Error: {repo}: {error}"));
-                    RepoReport {
+                    reports.push(RepoReport {
                         error: Some(error),
                         ..RepoReport::new(repo, Status::Failed)
-                    }
-                })
-            })
-            .collect()
+                    });
+                }
+            }
+        }
+        reports
     }
 
     fn back_up(&self, repo: &RepoId) -> Result<RepoReport> {
@@ -252,7 +261,10 @@ pub fn verify(destination: &dyn Destination, scratch: &Path) -> Result<Vec<Check
     if let Some(root) = destination.local_root() {
         for path in find_mirrors(&root.join("mirrors"), 3)? {
             let item = path.strip_prefix(root).unwrap_or(&path);
-            report(item.to_string_lossy().replace('\\', "/"), git::fsck(&path));
+            let result = git::fsck(&path);
+            // An interrupted check says nothing about the mirror.
+            shutdown::check()?;
+            report(item.to_string_lossy().replace('\\', "/"), result);
         }
     }
     snapshot::verify_all(
