@@ -141,6 +141,21 @@ On Windows, write paths as `'D:\Backups'` or `"D:/Backups"`.
 
 The token comes from `FERRIBAK_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` or `token_file`, in that order. It is optional for public repositories in `repos`. A fine-grained token needs read-only **Contents** and **Metadata** access. There is no token flag, because arguments are visible to other users.
 
+### Snippet to paste a token to a file without leaving it in the shell history:
+
+```bash
+token_file=~/.config/ferribak/token-my-org
+install -d -m 700 ~/.config/ferribak
+(umask 077 && read -rs -p "GitHub token: " token && printf '%s\n' "$token" > "$token_file")
+unset token
+
+# Verify permissions (600) and line endings (single trailing newline, no CR/extra blank lines)
+stat -c '%a %n' "$token_file"
+wc -l "$token_file"
+LC_ALL=C tr -d '\015' < "$token_file" | cmp -s - "$token_file" && echo "no CR"
+unset token_file
+```
+
 ### Several tokens and organizations
 
 A fine-grained token covers one owner (you or one organization). To back up several, create one token per owner, save each in its own file (`chmod 600`) and list the files in `token_files`. They are used in addition to the token above, which comes first; a repeated token is used once.
