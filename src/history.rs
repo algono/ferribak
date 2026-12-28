@@ -134,11 +134,13 @@ impl<'a> Recorder<'a> {
 }
 
 /// The stored records, newest first. Unreadable ones are returned as errors.
-pub fn load(destination: &dyn Destination) -> Result<Vec<Result<Run>>> {
+///
+/// Each record is only opened when the iterator reaches it.
+pub fn load(destination: &dyn Destination) -> Result<impl Iterator<Item = Result<Run>>> {
     Ok(records(destination)?
         .into_iter()
         .rev()
-        .filter_map(|(_, key)| match destination.open(&key) {
+        .filter_map(move |(_, key)| match destination.open(&key) {
             // Expired by a running backup since it was listed.
             Err(error)
                 if error
@@ -151,8 +153,7 @@ pub fn load(destination: &dyn Destination) -> Result<Vec<Result<Run>>> {
                 serde_json::from_reader(BufReader::new(reader))
                     .with_context(|| format!("Invalid history record {key}"))
             })),
-        })
-        .collect())
+        }))
 }
 
 /// Every record with its number, oldest first. Other files are left alone.
@@ -208,9 +209,25 @@ mod tests {
 
         let numbers = load(&destination)
             .unwrap()
-            .into_iter()
             .map(|run| run.unwrap().run)
             .collect::<Vec<_>>();
         assert_eq!(numbers, [4, 3, 2]);
+    }
+
+    #[test]
+    fn skips_records_that_expire_after_being_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        LocalDestination::init(dir.path()).unwrap();
+        let destination = LocalDestination::open(dir.path(), Duration::ZERO).unwrap();
+        let _lock = destination.lock().unwrap();
+        for _ in 0..3 {
+            Recorder::new(&destination, 0).finish(&[]);
+        }
+
+        let records = load(&destination).unwrap();
+        expire(&destination, 1).unwrap();
+
+        let numbers = records.map(|run| run.unwrap().run).collect::<Vec<_>>();
+        assert_eq!(numbers, [3]);
     }
 }

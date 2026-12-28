@@ -206,10 +206,12 @@ fn count(reports: &[RepoReport], status: Status) -> usize {
         .count()
 }
 
-/// The newest `limit` runs (0 for all) that mention a `wanted` repository, and the number
-/// of unreadable records.
+/// The newest `limit` runs (0 for all) that mention a `wanted` repository (if any is
+/// given), and the number of unreadable records met while looking for them.
+///
+/// `records` come newest first, and none is taken after the last run needed.
 fn select_runs(
-    records: Vec<Result<Run>>,
+    records: impl IntoIterator<Item = Result<Run>>,
     wanted: &[(String, String)],
     limit: usize,
 ) -> (Vec<Run>, usize) {
@@ -232,8 +234,10 @@ fn select_runs(
                 continue;
             }
         }
-        if limit == 0 || runs.len() < limit {
-            runs.push(run);
+        runs.push(run);
+        // Checked here so that the next record is not even opened. Never true for 0.
+        if runs.len() == limit {
+            break;
         }
     }
     (runs, unreadable)
@@ -389,4 +393,31 @@ fn print(text: &str) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{}", log::redact(text))?;
     stdout.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn takes_no_record_after_the_limit() {
+        let run = |number| {
+            Ok(Run {
+                run: number,
+                started_ms: 0,
+                complete: true,
+                selected: 0,
+                counts: Counts::default(),
+                repos: Vec::new(),
+            })
+        };
+        let records = [run(2), run(1)]
+            .into_iter()
+            .chain(std::iter::from_fn(|| panic!("read past the limit")));
+
+        let (runs, unreadable) = select_runs(records, &[], 2);
+
+        assert_eq!(runs.iter().map(|run| run.run).collect::<Vec<_>>(), [2, 1]);
+        assert_eq!(unreadable, 0);
+    }
 }

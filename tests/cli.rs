@@ -1336,3 +1336,56 @@ fn history_keeps_failures_and_a_failure_to_save_it_is_not_fatal() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("the run history was not saved"), "{stderr}");
 }
+
+#[test]
+fn history_reads_no_further_than_the_limit() {
+    let fixture = Fixture::new();
+    fixture.create_remote("me/one");
+    fixture.commit("me/one", "main", "first");
+    fixture.configure_local(&["me/one"], "");
+    fixture.init();
+    // me/one changes in runs 1 and 3 only.
+    fixture.run_json(0);
+    fixture.run_json(0);
+    fixture.commit("me/one", "main", "second");
+    fixture.run_json(0);
+    fixture.run_json(0);
+
+    let check = |args: &[&str], code: i32, expected: &[u64]| {
+        let output = fixture.run(&[&["history", "--json"], args].concat());
+        assert_code(&output, code);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let numbers = report["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|run| run["run"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(numbers, expected, "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.contains("Invalid history record"),
+            code == 1,
+            "{args:?}: {stderr}"
+        );
+    };
+    let corrupt = |name: &str| {
+        let records = fixture.destination().join(".ferribak").join("history");
+        fs::write(records.join(name), "{").unwrap();
+    };
+
+    // An older record is only read, and reported, if it is needed.
+    corrupt("0000000001.json");
+    check(&["--limit", "1"], 0, &[4]);
+    check(&["--limit", "3"], 0, &[4, 3, 2]);
+    check(&["--limit", "4"], 1, &[4, 3, 2]);
+    check(&["--limit", "0"], 1, &[4, 3, 2]);
+    check(&[], 1, &[4, 3, 2]);
+    check(&["--repo", "me/one", "--limit", "1"], 0, &[3]);
+    check(&["--repo", "me/one", "--limit", "2"], 1, &[3]);
+
+    // An unreadable record does not count towards the limit.
+    corrupt("0000000004.json");
+    check(&["--limit", "1"], 1, &[3]);
+    check(&["--limit", "2"], 1, &[3, 2]);
+}

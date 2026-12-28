@@ -139,7 +139,7 @@ ferribak history --repo me/project        # repeatable
 
 Runs made before this feature are not listed. A repository that was interrupted is not recorded; with `mode = "mirror"`, refs it had already fetched do not show up later either.
 
-With `--json`, `runs` lists `run`, `started_ms`, `complete` (every selected repository was processed), `selected`, `counts` and `repos`, whose entries are those of `run --json`. An unreadable record is reported on stderr and makes the exit code `1`.
+With `--json`, `runs` lists `run`, `started_ms`, `complete` (every selected repository was processed), `selected`, `counts` and `repos`, whose entries are those of `run --json`. Records are read from the newest until `--limit` runs are found, so older ones are not checked; `--limit 0` reads them all. An unreadable record that is read is reported on stderr, does not count towards `--limit` and makes the exit code `1`.
 
 ## Configuration
 
