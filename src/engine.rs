@@ -1,4 +1,5 @@
 use crate::{
+    changes::Changes,
     config::{Backup, Mode},
     destination::{
         Destination, Key,
@@ -11,7 +12,7 @@ use crate::{
     snapshot::{self, Series},
 };
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -28,7 +29,7 @@ pub struct Engine<'a> {
     pub scratch: &'a Path,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Updated,
@@ -37,7 +38,18 @@ pub enum Status {
     Failed,
 }
 
-#[derive(Serialize)]
+impl Status {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Updated => "updated",
+            Self::Unchanged => "unchanged",
+            Self::Empty => "empty",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 pub struct RepoReport {
     pub repo: String,
     pub status: Status,
@@ -47,6 +59,9 @@ pub struct RepoReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_bytes: Option<u64>,
     pub rotated: usize,
+    /// How the refs differ from the previous backup, if they do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Changes>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -59,7 +74,18 @@ impl RepoReport {
             snapshot: None,
             snapshot_bytes: None,
             rotated: 0,
+            changes: None,
             error: None,
+        }
+    }
+
+    /// What happened, without the repository's name or the error.
+    pub fn details(&self) -> Option<String> {
+        match &self.changes {
+            Some(changes) => Some(changes.describe()),
+            None if self.status != Status::Updated => None,
+            None if self.snapshot.is_some() => Some("new snapshot; no ref changes".into()),
+            None => Some("mirror refreshed; no ref changes".into()),
         }
     }
 }
@@ -74,9 +100,14 @@ pub struct CheckReport {
 
 impl Engine<'_> {
     /// Backs up one repository at a time: parallel transfers only make a disk seek.
+    /// `progress` receives the reports so far after each repository.
     ///
     /// A shutdown request stops the run, so there are then fewer reports than `repos`.
-    pub fn run(&self, repos: &[RepoId]) -> Vec<RepoReport> {
+    pub fn run(
+        &self,
+        repos: &[RepoId],
+        mut progress: impl FnMut(&[RepoReport]),
+    ) -> Vec<RepoReport> {
         let total = repos.len();
         let mut reports = Vec::with_capacity(total);
         for (index, repo) in repos.iter().enumerate() {
@@ -84,24 +115,31 @@ impl Engine<'_> {
                 break;
             }
             log::info(format_args!("[{}/{total}] {repo}", index + 1));
-            match self.back_up(repo) {
-                Ok(report) => reports.push(report),
+            let mut report = RepoReport::new(repo, Status::Unchanged);
+            match self.back_up(repo, &mut report) {
+                Ok(()) => {}
                 // It was cut short, which says nothing about the repository.
                 Err(_) if shutdown::requested() => break,
                 Err(error) => {
                     let error = log::redact(&format!("{error:#}"));
                     log::info(format_args!("Error: {repo}: {error}"));
-                    reports.push(RepoReport {
-                        error: Some(error),
-                        ..RepoReport::new(repo, Status::Failed)
-                    });
+                    report.status = Status::Failed;
+                    report.error = Some(error);
                 }
             }
+            let status = report.status.name();
+            match report.details() {
+                Some(details) => log::info(format_args!("  -> {status}: {details}")),
+                None => log::info(format_args!("  -> {status}")),
+            }
+            reports.push(report);
+            progress(&reports);
         }
         reports
     }
 
-    fn back_up(&self, repo: &RepoId) -> Result<RepoReport> {
+    /// Fills in `report` as facts become known, so that a later failure keeps them.
+    fn back_up(&self, repo: &RepoId, report: &mut RepoReport) -> Result<()> {
         let remote = self.provider.remote(repo);
         let advertised = git::remote_refs(&remote)?;
         let host = self.provider.host_key();
@@ -111,20 +149,21 @@ impl Engine<'_> {
             vec!["bundles".into(), host.clone(), owner.clone(), name.clone()],
         );
 
-        let (path, state, changed) = if self.backup.mode == Mode::Bundle {
+        // `before` is what the mirror held, if there was one.
+        let (path, state, changed, before) = if self.backup.mode == Mode::Bundle {
             let latest = series.latest()?;
             if advertised.refs.is_empty() {
                 ensure!(latest.is_none(), NOW_EMPTY);
                 log::debug(format_args!("{repo}: the remote is empty; skipping"));
-                return Ok(RepoReport::new(repo, Status::Empty));
+                report.status = Status::Empty;
+                return Ok(());
             }
             if latest.is_some_and(|latest| latest.fingerprint == advertised.fingerprint()) {
                 log::debug(format_args!(
                     "{repo}: unchanged since the latest snapshot; skipping"
                 ));
-                let mut report = RepoReport::new(repo, Status::Unchanged);
                 report.rotated = self.finish_rotation(&series)?;
-                return Ok(report);
+                return Ok(());
             }
             let path = self.scratch.join("clone.git");
             remove_dir(&path)?;
@@ -134,26 +173,38 @@ impl Engine<'_> {
             if state.refs.is_empty() {
                 ensure!(series.latest()?.is_none(), NOW_EMPTY);
                 remove_dir(&path)?;
-                return Ok(RepoReport::new(repo, Status::Empty));
+                report.status = Status::Empty;
+                return Ok(());
             }
-            (path, state, true)
+            (path, state, true, None)
         } else {
             let path = self.mirror_path(&host, &owner, &name)?;
-            let Some((state, changed)) = self.sync_mirror(&remote, &path, &advertised)? else {
+            let mut before = None;
+            let synced = self.sync_mirror(&remote, &path, &advertised, &mut before);
+            // A failed fetch can still have moved some refs, which no later run would see.
+            if synced.is_err()
+                && self.backup.mode == Mode::Mirror
+                && let Some(before) = &before
+                && let Ok(after) = git::local_refs(&path)
+            {
+                report.changes = Changes::between(Some(before), &after);
+            }
+            let Some((state, changed)) = synced? else {
                 log::debug(format_args!("{repo}: the remote is empty; skipping"));
-                return Ok(RepoReport::new(repo, Status::Empty));
+                report.status = Status::Empty;
+                return Ok(());
             };
-            (path, state, changed)
+            (path, state, changed, before)
         };
 
-        let status = if changed {
-            Status::Updated
-        } else {
-            Status::Unchanged
-        };
-        let mut report = RepoReport::new(repo, status);
+        if changed {
+            report.status = Status::Updated;
+        }
         if self.backup.mode == Mode::Mirror {
-            return Ok(report);
+            if changed {
+                report.changes = Changes::between(before.as_ref(), &state);
+            }
+            return Ok(());
         }
         let fingerprint = state.fingerprint();
         if series
@@ -163,23 +214,36 @@ impl Engine<'_> {
             log::debug(format_args!(
                 "{repo}: no snapshot of the current refs; creating one"
             ));
+            // The last snapshot, so that changes survive a run that failed to store one.
+            let previous = series
+                .last_manifest()?
+                .map(|manifest| RefState {
+                    head: manifest.head,
+                    refs: manifest.refs,
+                })
+                .or(before);
             let snapshot = series.create(&repo.to_string(), &path, &state, self.scratch)?;
             report.status = Status::Updated;
+            report.changes = Changes::between(previous.as_ref(), &state);
             report.snapshot_bytes = Some(snapshot.size);
+            report.snapshot = Some(snapshot.bundle.to_string());
             report.rotated = series
                 .rotate(self.backup.keep_last)
                 .with_context(|| format!("{} was stored, but rotation failed", snapshot.bundle))?;
-            report.snapshot = Some(snapshot.bundle.to_string());
         } else {
             log::debug(format_args!(
                 "{repo}: the latest snapshot is current; not creating one"
             ));
+            // The mirror can lag behind the latest snapshot; say what it gained.
+            if changed && let Some(before) = &before {
+                report.changes = Changes::between(Some(before), &state);
+            }
             report.rotated = self.finish_rotation(&series)?;
         }
         if self.backup.mode == Mode::Bundle {
             remove_dir(&path)?;
         }
-        Ok(report)
+        Ok(())
     }
 
     /// Retries a rotation that failed after an earlier run stored its snapshot.
@@ -205,12 +269,13 @@ impl Engine<'_> {
     }
 
     /// Returns the mirror's refs and whether they changed, or `None` if there is nothing
-    /// to mirror.
+    /// to mirror. `previous` receives the refs of an existing mirror before any fetch.
     fn sync_mirror(
         &self,
         remote: &Remote,
         path: &Path,
         advertised: &RefState,
+        previous: &mut Option<RefState>,
     ) -> Result<Option<(RefState, bool)>> {
         if !path.exists() {
             if advertised.refs.is_empty() {
@@ -228,6 +293,7 @@ impl Engine<'_> {
             return Ok(Some((state, true)));
         }
         let before = git::local_refs(path)?;
+        *previous = Some(before.clone());
         ensure!(!advertised.refs.is_empty(), NOW_EMPTY);
         if before == *advertised {
             log::debug(format_args!(
@@ -348,7 +414,7 @@ mod tests {
         };
         let mirror = dir.path().join("mirror.git");
         engine
-            .sync_mirror(&remote, &mirror, &advertised)
+            .sync_mirror(&remote, &mirror, &advertised, &mut None)
             .unwrap()
             .unwrap();
 
@@ -357,11 +423,17 @@ mod tests {
         let stale = git::remote_refs(&remote).unwrap();
         git(&source, &["update-ref", "-d", "refs/tags/one"]);
         git(&source, &["update-ref", "-d", "refs/tags/two"]);
-        assert!(engine.sync_mirror(&remote, &mirror, &stale).is_err());
+        assert!(
+            engine
+                .sync_mirror(&remote, &mirror, &stale, &mut None)
+                .is_err()
+        );
         assert_eq!(git::local_refs(&mirror).unwrap(), advertised);
 
         let new = dir.path().join("new.git");
-        let synced = engine.sync_mirror(&remote, &new, &advertised).unwrap();
+        let synced = engine
+            .sync_mirror(&remote, &new, &advertised, &mut None)
+            .unwrap();
         assert!(synced.is_none());
         assert!(!new.exists());
     }

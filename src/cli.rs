@@ -29,6 +29,8 @@ pub enum Commands {
     List(Output),
     /// Re-check every stored mirror and bundle (offline)
     Verify(Output),
+    /// Show what past runs changed, newest first (offline)
+    History(History),
     /// Print the resolved configuration path
     Config,
 }
@@ -38,6 +40,18 @@ pub struct Selection {
     /// Only back up this selected repository (repeatable)
     #[arg(long = "repo", value_name = "OWNER/NAME")]
     pub repos: Vec<String>,
+    #[command(flatten)]
+    pub output: Output,
+}
+
+#[derive(Args)]
+pub struct History {
+    /// Only show this repository (repeatable)
+    #[arg(long = "repo", value_name = "OWNER/NAME")]
+    pub repos: Vec<String>,
+    /// Number of runs to show; 0 shows all that are kept
+    #[arg(long, value_name = "N", default_value_t = 10)]
+    pub limit: usize,
     #[command(flatten)]
     pub output: Output,
 }
@@ -53,6 +67,7 @@ impl Commands {
     pub fn json(&self) -> bool {
         match self {
             Self::Run(args) => args.output.json,
+            Self::History(args) => args.output.json,
             Self::List(args) | Self::Verify(args) => args.json,
             Self::Init | Self::Config => false,
         }

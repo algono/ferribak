@@ -97,19 +97,49 @@ ferribak list             # show which repositories are selected
 ferribak run              # back up
 ferribak run --repo me/project
 ferribak verify           # re-check everything stored, offline
+ferribak history          # what recent runs changed, offline
 ```
 
-`--config PATH` and `--debug` work with every command; `list`, `run` and `verify` accept `--json`. Reports go to stdout and everything else to stderr.
+`--config PATH` and `--debug` work with every command; `list`, `run`, `verify` and `history` accept `--json`. Reports go to stdout and everything else to stderr.
 
 To troubleshoot, add `--debug`: it prints the paths, backup mode and token sources (never the tokens), API requests, `git` commands and their failure statuses, disk wait retries and snapshot decisions.
 
 | Exit code | Meaning |
 | :--- | :--- |
 | `0` | Success |
-| `1` | Some repositories or stored items failed |
+| `1` | Some repositories, stored items or history records failed |
 | `2` | Fatal, configuration, authentication or lock error, or interrupted |
 
 On Linux, `SIGINT` (Ctrl-C), `SIGTERM`, `SIGHUP` and `SIGQUIT` stop `run` and `verify` cleanly: no further repository is started, Git is stopped, and the exit code is `2`. With `--json`, the report has `"status": "interrupted"`; for a `run` cut short while backing up, `repos` lists only the repositories it finished. Snapshots already stored are kept. Ctrl-C on Windows is not handled.
+
+## What changed
+
+`run` follows each repository on stderr with its outcome: `updated`, `unchanged`, `empty` or `failed`. The summary on stdout lists all but the unchanged ones:
+
+```text
+4 repositories: 2 updated, 1 unchanged, 0 empty, 1 failed; 2 snapshots added, 0 rotated out
+new: me/fresh
+updated: me/project (default branch main -> dev; branches: +dev ~main -old; tags: +v2)
+failed: me/gone
+```
+
+`+`, `~` and `-` mean added, updated (including force-pushes) and deleted. Text shows up to five names for each. Changes are relative to the latest snapshot, or to the mirror with `mode = "mirror"`. A repository without either is listed under `new`.
+
+With `--json`, each entry of `repos` that differs has a `changes` object. A new repository has `new_repository`, with the number of `branches`, `tags`, `pull_requests` and `other_refs`. Otherwise it has any of `default_branch` (`from`, `to`) and `branches`, `tags`, `pull_requests` and `other_refs`, each with `added`, `updated` and `deleted` (`count`, and up to 50 `names`). A failed repository can have `changes` too, and the `snapshot` it stored before failing.
+
+### History
+
+```sh
+ferribak history                          # the last 10 runs, newest first
+ferribak history --limit 0                # every run kept
+ferribak history --repo me/project        # repeatable
+```
+
+`history` reads the destination only: it needs neither network, token nor Git, and works while a backup is running. Each `run` that reaches the destination is recorded, and the latest 365 records are kept. With `--repo`, only runs where that repository was not unchanged are shown and counted by `--limit`; the totals still describe the whole run. Times are UTC by the machine's clock, which may be wrong on a Pi without a clock battery; run numbers always give the order.
+
+Runs made before this feature are not listed. A repository that was interrupted is not recorded; with `mode = "mirror"`, refs it had already fetched do not show up later either.
+
+With `--json`, `runs` lists `run`, `started_ms`, `complete` (every selected repository was processed), `selected`, `counts` and `repos`, whose entries are those of `run --json`. An unreadable record is reported on stderr and makes the exit code `1`.
 
 ## Configuration
 

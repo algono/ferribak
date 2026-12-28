@@ -12,6 +12,8 @@
 | `git` | Runs the system `git`; askpass helper |
 | `snapshot` | Bundle creation, verification, rotation |
 | `engine` | Per-repository workflow |
+| `changes` | Differences between two ref states |
+| `history` | Run records |
 | `shutdown` | Signal flag and interruptible waiting |
 
 ## Trait boundaries
@@ -30,6 +32,7 @@ Remote destinations will also need a local scratch directory setting, and lockin
 ```text
 <destination>/
   .ferribak/{layout,lock,tmp/}
+  .ferribak/history/<run number>.json
   mirrors/<host>/<owner>/<name>.git
   bundles/<host>/<owner>/<name>/<UTC timestamp>.{bundle,json}
 ```
@@ -37,6 +40,14 @@ Remote destinations will also need a local scratch directory setting, and lockin
 The manifest (`.json`) is published after its bundle passes verification. Rotation only counts snapshots with a manifest, and runs only when the latest snapshot is current: after storing a new one, and on later unchanged runs, which finishes a rotation that failed. A lower `keep_last` therefore applies on the next run.
 
 `tmp/` is emptied whenever the lock is taken, which removes whatever an interrupted `run` or `verify` left there.
+
+## History
+
+Snapshot manifests cannot provide the history: `mirror` mode has none, rotation deletes them, and they say nothing about empty or failed repositories. So each run writes its own record, holding the counts and the reports of the repositories that were not unchanged. Ref names are capped per kind and operation, and only the newest 365 records are kept.
+
+A record is staged and promoted like any object, and rewritten after each repository that is not unchanged, so a killed run keeps its progress. Records are numbered rather than dated, so a wrong clock cannot reorder or expire the wrong ones. Failing to write one is only a warning: it must not fail a backup. Being under `.ferribak/`, they are invisible to `verify`, which only reads `mirrors/` and `bundles/`. `history` takes no lock, since it writes nothing and records are replaced atomically.
+
+Changes are computed against the newest manifest, so those of a run that failed to store a snapshot are reported by the next one. `mirror` mode compares the mirror before and after fetching, including after a failed fetch.
 
 ## Interruption
 

@@ -384,6 +384,12 @@ fn retries_a_failed_rotation_while_unchanged() {
         let report = fixture.run_json(1);
         let error = report["repos"][0]["error"].as_str().unwrap();
         assert!(error.contains("was stored, but rotation failed"), "{error}");
+        // What was stored before the failure is still reported.
+        assert!(report["repos"][0]["snapshot"].is_string());
+        assert_eq!(
+            report["repos"][0]["changes"]["branches"]["updated"]["count"],
+            1
+        );
         // Still failing, and still reported, although nothing changed.
         fixture.run_json(1);
 
@@ -1008,6 +1014,11 @@ mod signals {
             assert!(!fixture.mirror(&host, "me/three").exists());
             // The lock is free and the earlier backup is intact.
             assert_code(&fixture.run(&["verify"]), 0);
+            let history = fixture.run(&["history", "--json"]);
+            assert_code(&history, 0);
+            let history: Value = serde_json::from_slice(&history.stdout).unwrap();
+            assert_eq!(history["runs"][0]["complete"], false);
+            assert_eq!(history["runs"][0]["repos"][0]["repo"], "me/one");
         }
     }
 
@@ -1109,4 +1120,219 @@ mod signals {
         assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
         assert_code(&fixture.run(&["verify"]), 0);
     }
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn run_lists_every_repository_that_was_not_unchanged() {
+    let fixture = Fixture::new();
+    for repo in ["me/empty", "me/moving", "me/still"] {
+        fixture.create_remote(repo);
+    }
+    fixture.commit("me/moving", "main", "first");
+    fixture.commit("me/still", "main", "first");
+    fixture.configure_local(&["me/absent", "me/empty", "me/moving", "me/still"], "");
+    fixture.init();
+
+    let output = fixture.run(&["run"]);
+    assert_code(&output, 1);
+    let text = stdout(&output);
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        [
+            "4 repositories: 2 updated, 0 unchanged, 1 empty, 1 failed; \
+             2 snapshots added, 0 rotated out",
+            "new: me/moving, me/still",
+            "empty: me/empty",
+            "failed: me/absent",
+        ]
+    );
+
+    fixture.commit("me/moving", "main", "second");
+    let output = fixture.run(&["run"]);
+    assert_code(&output, 1);
+    let text = stdout(&output);
+    assert!(
+        text.contains("\nupdated: me/moving (branches: ~main)\n"),
+        "{text}"
+    );
+    assert!(!text.contains("me/still"), "{text}");
+    // Each status follows its repository on stderr.
+    let progress = String::from_utf8_lossy(&output.stderr);
+    for expected in [
+        "[1/4] me/absent\n",
+        "  -> failed\n",
+        "[2/4] me/empty\n  -> empty\n",
+        "[3/4] me/moving\n  -> updated: branches: ~main\n",
+        "[4/4] me/still\n  -> unchanged\n",
+    ] {
+        assert!(progress.contains(expected), "{expected}\n{progress}");
+    }
+}
+
+#[test]
+fn reports_ref_changes_in_every_mode() {
+    for mode in ["mirror", "bundle", "both"] {
+        let fixture = Fixture::new();
+        fixture.create_remote("me/one");
+        fixture.commit("me/one", "main", "first");
+        fixture.commit("me/one", "old", "old");
+        let remote = fixture.remote("me/one");
+        fixture.git(&remote, &["tag", "v1", "main"]);
+        fixture.configure_local(&["me/one"], &format!("mode = \"{mode}\""));
+        fixture.init();
+
+        let report = fixture.run_json(0);
+        assert_eq!(
+            report["repos"][0]["changes"],
+            serde_json::json!({ "new_repository": {
+                "branches": 2, "tags": 1, "pull_requests": 0, "other_refs": 0
+            }}),
+            "{mode}"
+        );
+        assert!(fixture.run_json(0)["repos"][0].get("changes").is_none());
+
+        fixture.git(&remote, &["branch", "-D", "old"]);
+        fixture.git(&remote, &["branch", "dev", "main"]);
+        fixture.git(&remote, &["symbolic-ref", "HEAD", "refs/heads/dev"]);
+        fixture.git(&remote, &["tag", "-d", "v1"]);
+        fixture.git(&remote, &["tag", "v2", "main"]);
+        fixture.git(&remote, &["update-ref", "refs/pull/1/head", "main"]);
+        fixture.commit("me/one", "main", "second");
+        let changes = &fixture.run_json(0)["repos"][0]["changes"];
+        let one = |name: &str| serde_json::json!({ "count": 1, "names": [name] });
+        assert_eq!(
+            *changes,
+            serde_json::json!({
+                "default_branch": { "from": "main", "to": "dev" },
+                "branches": { "added": one("dev"), "updated": one("main"), "deleted": one("old") },
+                "tags": { "added": one("v2"), "deleted": one("v1") },
+                "pull_requests": { "added": one("1/head") },
+            }),
+            "{mode}"
+        );
+
+        // The default branch alone.
+        fixture.git(&remote, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let output = fixture.run(&["run"]);
+        assert_code(&output, 0);
+        let text = stdout(&output);
+        assert!(
+            text.contains("updated: me/one (default branch dev -> main)"),
+            "{mode}: {text}"
+        );
+    }
+}
+
+#[test]
+fn history_lists_past_runs_offline() {
+    for mode in ["mirror", "bundle", "both"] {
+        let fixture = Fixture::new();
+        fixture.create_remote("me/one");
+        fixture.create_remote("me/two");
+        fixture.commit("me/one", "main", "first");
+        fixture.commit("me/two", "main", "first");
+        let backup = format!("mode = \"{mode}\"\nkeep_last = 1");
+        fixture.configure_local(&["me/one", "me/two"], &backup);
+        fixture.init();
+
+        let output = fixture.run(&["history"]);
+        assert_code(&output, 0);
+        assert_eq!(stdout(&output), "No matching history\n");
+
+        fixture.run_json(0);
+        fixture.run_json(0);
+        fixture.commit("me/one", "main", "second");
+        fixture.run_json(0);
+        // Neither the remotes nor a token are needed, and a running backup is no obstacle.
+        fs::remove_dir_all(fixture.path("remotes")).unwrap();
+        let lock = File::create(fixture.destination().join(".ferribak").join("lock")).unwrap();
+        lock.lock().unwrap();
+
+        let json = |args: &[&str]| {
+            let output = fixture.run(&[&["history", "--json"], args].concat());
+            assert_code(&output, 0);
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        };
+        let numbers = |report: &Value| {
+            let runs = report["runs"].as_array().unwrap();
+            runs.iter()
+                .map(|run| run["run"].clone())
+                .collect::<Vec<_>>()
+        };
+        let all = json(&[]);
+        assert_eq!(all["status"], "success");
+        assert_eq!(numbers(&all), [3, 2, 1], "{mode}");
+        assert_eq!(all["runs"][0]["complete"], true);
+        assert_eq!(all["runs"][0]["counts"]["unchanged"], 1);
+        assert_eq!(all["runs"][0]["repos"].as_array().unwrap().len(), 1);
+        assert_eq!(all["runs"][1]["repos"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            all["runs"][0]["repos"][0]["changes"]["branches"]["updated"]["names"][0],
+            "main"
+        );
+        assert_eq!(numbers(&json(&["--limit", "1"])), [3]);
+        assert_eq!(numbers(&json(&["--limit", "0"])), [3, 2, 1]);
+        // The limit counts matching runs.
+        let two = json(&["--repo", "ME/Two", "--limit", "1"]);
+        assert_eq!(numbers(&two), [1]);
+        assert_eq!(two["runs"][0]["repos"].as_array().unwrap().len(), 1);
+        assert_eq!(two["runs"][0]["repos"][0]["repo"], "me/two");
+
+        let output = fixture.run(&["history", "--repo", "me/one", "--limit", "1"]);
+        assert_code(&output, 0);
+        let text = stdout(&output);
+        assert!(text.starts_with("run 3, "), "{text}");
+        assert!(
+            text.ends_with("  updated: me/one (branches: ~main)\n"),
+            "{text}"
+        );
+        assert_code(&fixture.run(&["history", "--repo", "nonsense"]), 2);
+
+        drop(lock);
+
+        // The records are neither mirrors nor orphaned bundles.
+        let output = fixture.run(&["verify", "--json"]);
+        assert_code(&output, 0);
+        assert!(!stdout(&output).contains("history"));
+
+        // A damaged record is reported, and the others are still shown.
+        let records = fixture.destination().join(".ferribak").join("history");
+        fs::write(records.join("0000000002.json"), "{").unwrap();
+        let output = fixture.run(&["history", "--json"]);
+        assert_code(&output, 1);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(numbers(&report), [3, 1]);
+    }
+}
+
+#[test]
+fn history_keeps_failures_and_a_failure_to_save_it_is_not_fatal() {
+    let fixture = Fixture::new();
+    fixture.create_remote("me/one");
+    fixture.commit("me/one", "main", "first");
+    fixture.configure_local(&["me/absent", "me/one"], "");
+    fixture.init();
+    fixture.run_json(1);
+
+    let output = fixture.run(&["history"]);
+    assert_code(&output, 0);
+    let text = stdout(&output);
+    assert!(text.contains("\n  new: me/one\n"), "{text}");
+    assert!(
+        text.contains("\n  failed: me/absent: git ls-remote failed"),
+        "{text}"
+    );
+
+    // A file where the directory belongs.
+    let records = fixture.destination().join(".ferribak").join("history");
+    fs::remove_dir_all(&records).unwrap();
+    fs::write(&records, "").unwrap();
+    let output = fixture.run(&["run", "--repo", "me/one"]);
+    assert_code(&output, 0);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("the run history was not saved"), "{stderr}");
 }

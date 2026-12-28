@@ -1,8 +1,10 @@
+mod changes;
 mod cli;
 mod config;
 mod destination;
 mod engine;
 mod git;
+mod history;
 mod log;
 mod provider;
 mod shutdown;
@@ -14,6 +16,7 @@ use cli::{Cli, Commands};
 use config::Config;
 use destination::local::{LocalDestination, Lock};
 use engine::{CheckReport, Engine, RepoReport, Status};
+use history::{Counts, Recorder, Run};
 use provider::{Provider, RepoId, github::GitHub};
 use serde_json::{Value, json};
 use std::{
@@ -26,6 +29,8 @@ use std::{
 const SUCCESS: u8 = 0;
 const PARTIAL_FAILURE: u8 = 1;
 const FATAL: u8 = 2;
+/// Repository names per line in the grouped lists of a summary.
+const NAMES_PER_LINE: usize = 5;
 
 fn main() -> ExitCode {
     if let Some(answer) = git::askpass() {
@@ -121,13 +126,15 @@ fn run(cli: &Cli) -> Result<u8> {
             let provider = GitHub::new(&config.github, tokens).with_routes(routes);
             let repos = restrict(discovered, &args.repos)?;
             let (destination, _lock) = open_destination(&config)?;
+            let mut recorder = Recorder::new(&destination, repos.len());
             let reports = Engine {
                 provider: &provider,
                 destination: &destination,
                 backup: &config.backup,
                 scratch: &destination.scratch_dir(),
             }
-            .run(&repos);
+            .run(&repos, |reports| recorder.progress(reports));
+            recorder.finish(&reports);
             if let Some(reason) = shutdown::interrupted()
                 && reports.len() < repos.len()
             {
@@ -136,6 +143,22 @@ fn run(cli: &Cli) -> Result<u8> {
             let failed = count(&reports, Status::Failed);
             finish(args.output.json, failed, "repos", json!(reports), || {
                 run_summary(&reports)
+            })
+        }
+        Commands::History(args) => {
+            let wanted = args
+                .repos
+                .iter()
+                .map(|name| RepoId::parse(name).map(|id| id.key()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(anyhow::Error::msg)?;
+            // No lock: nothing is written, and records are replaced atomically, so this
+            // also works while a backup is running.
+            let wait = Duration::from_secs(config.destination.wait_secs);
+            let destination = LocalDestination::open(&config.destination.path, wait)?;
+            let (runs, unreadable) = select_runs(history::load(&destination)?, &wanted, args.limit);
+            finish(args.output.json, unreadable, "runs", json!(runs), || {
+                history_summary(&runs)
             })
         }
         Commands::Verify(output) => {
@@ -183,22 +206,131 @@ fn count(reports: &[RepoReport], status: Status) -> usize {
         .count()
 }
 
+/// The newest `limit` runs (0 for all) that mention a `wanted` repository, and the number
+/// of unreadable records.
+fn select_runs(
+    records: Vec<Result<Run>>,
+    wanted: &[(String, String)],
+    limit: usize,
+) -> (Vec<Run>, usize) {
+    let mut runs = Vec::new();
+    let mut unreadable = 0;
+    for record in records {
+        let mut run = match record {
+            Ok(run) => run,
+            Err(error) => {
+                log::info(format_args!("Error: {error:#}"));
+                unreadable += 1;
+                continue;
+            }
+        };
+        if !wanted.is_empty() {
+            run.repos.retain(|report| {
+                RepoId::parse(&report.repo).is_ok_and(|id| wanted.contains(&id.key()))
+            });
+            if run.repos.is_empty() {
+                continue;
+            }
+        }
+        if limit == 0 || runs.len() < limit {
+            runs.push(run);
+        }
+    }
+    (runs, unreadable)
+}
+
 fn run_summary(reports: &[RepoReport]) -> String {
     let snapshots = reports.iter().filter(|r| r.snapshot.is_some()).count();
     let rotated = reports.iter().map(|r| r.rotated).sum::<usize>();
     let mut text = format!(
-        "{} repositories: {} updated, {} unchanged, {} empty, {} failed; \
-         {snapshots} snapshots added, {rotated} rotated out",
+        "{} repositories: {}; {snapshots} snapshots added, {rotated} rotated out",
         reports.len(),
-        count(reports, Status::Updated),
-        count(reports, Status::Unchanged),
-        count(reports, Status::Empty),
-        count(reports, Status::Failed),
+        counts_text(&Counts::of(reports)),
     );
-    for report in reports.iter().filter(|r| r.status == Status::Failed) {
-        text.push_str(&format!("\nfailed: {}", report.repo));
+    for line in outcome_lines(reports, false) {
+        text.push('\n');
+        text.push_str(&line);
     }
     text
+}
+
+fn history_summary(runs: &[Run]) -> String {
+    if runs.is_empty() {
+        return "No matching history".into();
+    }
+    let mut lines = Vec::new();
+    for run in runs {
+        let incomplete = if run.complete {
+            String::new()
+        } else {
+            format!(" (incomplete: {} repositories selected)", run.selected)
+        };
+        lines.push(format!(
+            "run {}, {}: {}{incomplete}",
+            run.run,
+            snapshot::format_timestamp(run.started_ms),
+            counts_text(&run.counts),
+        ));
+        for line in outcome_lines(&run.repos, true) {
+            lines.push(format!("  {}", line.replace('\n', "\n    ")));
+        }
+    }
+    lines.join("\n")
+}
+
+fn counts_text(counts: &Counts) -> String {
+    format!(
+        "{} updated, {} unchanged, {} empty, {} failed",
+        counts.updated, counts.unchanged, counts.empty, counts.failed
+    )
+}
+
+/// The repositories that were not unchanged. New and empty ones share lines, so that a
+/// first run over many repositories stays readable.
+fn outcome_lines(reports: &[RepoReport], with_errors: bool) -> Vec<String> {
+    let is_new = |report: &&RepoReport| {
+        report.status == Status::Updated
+            && report
+                .changes
+                .as_ref()
+                .is_some_and(|changes| changes.new_repository.is_some())
+    };
+    let grouped = |label: &str, names: Vec<&str>| {
+        names
+            .chunks(NAMES_PER_LINE)
+            .map(|chunk| format!("{label}: {}", chunk.join(", ")))
+            .collect::<Vec<_>>()
+    };
+    let with_status = |status: Status| reports.iter().filter(move |report| report.status == status);
+    let mut lines = grouped(
+        "new",
+        reports
+            .iter()
+            .filter(is_new)
+            .map(|report| report.repo.as_str())
+            .collect(),
+    );
+    for report in with_status(Status::Updated).filter(|report| !is_new(report)) {
+        let details = report.details().unwrap_or_default();
+        lines.push(format!("updated: {} ({details})", report.repo));
+    }
+    lines.extend(grouped(
+        "empty",
+        with_status(Status::Empty)
+            .map(|report| report.repo.as_str())
+            .collect(),
+    ));
+    for report in with_status(Status::Failed) {
+        let mut line = format!("failed: {}", report.repo);
+        if let Some(details) = report.details() {
+            line.push_str(&format!(" ({details})"));
+        }
+        if with_errors && let Some(error) = &report.error {
+            line.push_str(&format!(": {error}"));
+        }
+        lines.push(line);
+    }
+    lines
 }
 
 /// A run that did not reach every repository; `reports` holds the ones it finished.

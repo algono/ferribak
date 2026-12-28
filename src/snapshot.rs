@@ -78,6 +78,14 @@ impl<'a> Series<'a> {
         Ok(intact.then_some(manifest))
     }
 
+    /// The newest manifest, even if its bundle is gone: what was last backed up.
+    pub fn last_manifest(&self) -> Result<Option<Manifest>> {
+        self.manifests()?
+            .last()
+            .map(|key| read_manifest(self.destination, key))
+            .transpose()
+    }
+
     /// Bundles `repo`, verifies the stored copy and publishes it.
     pub fn create(
         &self,
@@ -328,7 +336,7 @@ fn read_header(reader: &mut impl BufRead) -> Result<Header> {
 }
 
 /// Formats milliseconds since the epoch as a sortable `YYYYMMDDTHHMMSSmmmZ`.
-fn format_timestamp(ms: u64) -> String {
+pub fn format_timestamp(ms: u64) -> String {
     let (seconds, millis) = (ms / 1000, ms % 1000);
     let (days, time) = (seconds / 86400, seconds % 86400);
     // Civil-from-days, with years starting in March so leap days come last.

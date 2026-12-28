@@ -196,4 +196,5 @@ Shut down from EmulationStation's menu or with `sudo poweroff`. On `SIGTERM`, `f
 
   Review the list, delete those files, run `verify`, then `sudo systemctl start ferribak.timer`. Leave `.ferribak/lock` alone: the system releases that lock by itself.
 - **A backup on every boot:** only a fully successful run updates the stamp, so one repository that keeps failing (for example one whose remote was emptied) keeps the backup due. Fix it or remove it from the selection.
+- **What did the last runs do?** `ferribak --config <CONFIG_PATH> history` lists what changed or failed, without network access.
 - **Nothing happens:** check `systemctl list-timers ferribak.timer` and the journal. For more detail, run `ferribak --config <CONFIG_PATH> --debug run` as `<USER>`.
